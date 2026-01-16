@@ -1,9 +1,9 @@
-defmodule LogitechReceiver.DeviceManager do
+defmodule LogitechReceiver.ReceiverManager do
   @moduledoc """
-  Manages discovery and lifecycle of Logitech devices.
+  Manages discovery and lifecycle of Logitech receivers.
 
-  Automatically discovers connected receivers and devices,
-  and maintains their state for activity detection.
+  Automatically discovers connected receivers and provides access
+  to paired devices through each receiver.
   """
 
   use GenServer
@@ -13,7 +13,7 @@ defmodule LogitechReceiver.DeviceManager do
 
   defmodule State do
     defstruct [
-      :devices,
+      :receivers,
       :scan_interval_ms
     ]
   end
@@ -27,24 +27,24 @@ defmodule LogitechReceiver.DeviceManager do
   end
 
   @doc """
-  List all discovered devices.
+  List all discovered receivers.
   """
-  def list_devices do
-    GenServer.call(__MODULE__, :list_devices, 5000)
+  def list_receivers do
+    GenServer.call(__MODULE__, :list_receivers, 5000)
   end
 
   @doc """
-  Get a specific device by path.
+  Get a specific receiver by path.
   """
-  def get_device(device_path) do
-    GenServer.call(__MODULE__, {:get_device, device_path}, 5000)
+  def get_receiver(receiver_path) do
+    GenServer.call(__MODULE__, {:get_receiver, receiver_path}, 5000)
   end
 
   @doc """
-  Refresh device discovery.
+  Refresh receiver discovery.
   """
-  def refresh_devices do
-    GenServer.call(__MODULE__, :refresh_devices, 5000)
+  def refresh_receivers do
+    GenServer.call(__MODULE__, :refresh_receivers, 5000)
   end
 
   @doc """
@@ -63,51 +63,51 @@ defmodule LogitechReceiver.DeviceManager do
   def init(opts) do
     scan_interval = opts[:scan_interval_ms] || 5000
 
-    Logger.info("Initializing DeviceManager with scan interval: #{scan_interval}ms")
+    Logger.info("Initializing ReceiverManager with scan interval: #{scan_interval}ms")
 
-    # Create registry for device processes
+    # Create registry for receiver processes
     {:ok, _} = Registry.start_link(keys: :unique, name: LogitechReceiver.Registry)
 
     state = %State{
-      devices: %{},
+      receivers: %{},
       scan_interval_ms: scan_interval
     }
 
     # Start scanning
-    send(self(), :scan_devices)
+    send(self(), :scan_receivers)
 
     {:ok, state}
   end
 
   @impl true
-  def handle_info(:scan_devices, state) do
-    new_state = discover_devices(state)
+  def handle_info(:scan_receivers, state) do
+    new_state = discover_receivers(state)
 
     # Schedule next scan
-    Process.send_after(self(), :scan_devices, state.scan_interval_ms)
+    Process.send_after(self(), :scan_receivers, state.scan_interval_ms)
 
     {:noreply, new_state}
   end
 
   @impl true
-  def handle_call(:list_devices, _from, state) do
-    devices_list =
-      state.devices
+  def handle_call(:list_receivers, _from, state) do
+    receivers_list =
+      state.receivers
       |> Enum.map(fn {path, _pid} -> path end)
       |> Enum.sort()
 
-    {:reply, {:ok, devices_list}, state}
+    {:reply, {:ok, receivers_list}, state}
   end
 
-  def handle_call({:get_device, device_path}, _from, state) do
-    case Map.get(state.devices, device_path) do
-      nil -> {:reply, {:error, "Device not found"}, state}
+  def handle_call({:get_receiver, receiver_path}, _from, state) do
+    case Map.get(state.receivers, receiver_path) do
+      nil -> {:reply, {:error, "Receiver not found"}, state}
       pid -> {:reply, {:ok, pid}, state}
     end
   end
 
-  def handle_call(:refresh_devices, _from, state) do
-    new_state = discover_devices(state)
+  def handle_call(:refresh_receivers, _from, state) do
+    new_state = discover_receivers(state)
     {:reply, :ok, new_state}
   end
 
@@ -120,14 +120,14 @@ defmodule LogitechReceiver.DeviceManager do
   # Private Helpers
   # ============================================================================
 
-  defp discover_devices(state) do
-    Logger.debug("Scanning for devices...")
+  defp discover_receivers(state) do
+    Logger.debug("Scanning for receivers...")
 
     case LogitechReceiver.HID.enumerate_devices() do
       {:ok, devices} ->
-        # Start or verify device processes
-        new_devices =
-          Enum.reduce(devices, state.devices, fn device, acc ->
+        # Start or verify receiver processes
+        new_receivers =
+          Enum.reduce(devices, state.receivers, fn device, acc ->
             path = device.path
 
             # Only start if not already running
@@ -144,26 +144,26 @@ defmodule LogitechReceiver.DeviceManager do
                     device_handle: handle
                   }) do
                     {:ok, pid} ->
-                      Logger.debug("Started device process for #{path}")
+                      Logger.debug("Started receiver process for #{path}")
                       Map.put(acc, path, pid)
 
                     {:error, reason} ->
-                      Logger.warning("Failed to start device #{path}: #{inspect(reason)}")
+                      Logger.warning("Failed to start receiver #{path}: #{inspect(reason)}")
                       LogitechReceiver.HID.close(handle)
                       acc
                   end
 
                 {:error, reason} ->
-                  Logger.warning("Failed to open device #{path}: #{inspect(reason)}")
+                  Logger.warning("Failed to open receiver #{path}: #{inspect(reason)}")
                   acc
               end
             end
           end)
 
-        %{state | devices: new_devices}
+        %{state | receivers: new_receivers}
 
       {:error, reason} ->
-        Logger.error("Device enumeration failed: #{inspect(reason)}")
+        Logger.error("Receiver enumeration failed: #{inspect(reason)}")
         state
     end
   end

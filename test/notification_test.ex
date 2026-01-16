@@ -1,7 +1,7 @@
 defmodule LogitechReceiver.NotificationTest do
   use ExUnit.Case
   require Logger
-  alias LogitechReceiver.{DeviceManager, Device}
+  alias LogitechReceiver.{ReceiverManager, Device}
 
   test "device notifications are received when devices are active" do
     # Start the application
@@ -11,7 +11,7 @@ defmodule LogitechReceiver.NotificationTest do
     Process.sleep(2000)
 
     # Get all devices
-    {:ok, devices} = DeviceManager.list_devices()
+    {:ok, devices} = ReceiverManager.list_receivers()
 
     if Enum.empty?(devices) do
       IO.puts("\n⚠️  No devices found - skipping test")

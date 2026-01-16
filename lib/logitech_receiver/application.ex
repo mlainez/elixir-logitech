@@ -8,7 +8,7 @@ defmodule LogitechReceiver.Application do
   @impl true
   def start(_type, _args) do
     children = [
-      LogitechReceiver.DeviceManager
+      LogitechReceiver.ReceiverManager
     ]
 
     opts = [strategy: :one_for_one, name: LogitechReceiver.Supervisor]

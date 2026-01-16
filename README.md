@@ -79,10 +79,10 @@ close(fd);
 ### 1. Listen for device activity
 
 ```elixir
-alias LogitechReceiver.{DeviceManager, Device}
+alias LogitechReceiver.{ReceiverManager, Device}
 
 # Discover devices
-{:ok, devices} = DeviceManager.list_devices()
+{:ok, devices} = ReceiverManager.list_receivers()
 
 # Listen to a device's activity
 device_path = "/dev/hidraw9"
