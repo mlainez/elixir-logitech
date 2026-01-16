@@ -377,10 +377,6 @@ defmodule LogitechReceiver.ReceiverManager do
         # Device slot is likely empty
         Logger.info("Device #{device_number}: no pairing info (#{inspect(reason)})")
         nil
-
-      _ ->
-        Logger.info("Device #{device_number + 1}: unexpected response type")
-        nil
     end
   end
 
