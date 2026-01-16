@@ -13,7 +13,24 @@ defmodule LogitechReceiver.HIDpp do
   # HID++ 2.0 Features
   @feature_root 0x0000
   @feature_device_name 0x0005
+  @feature_device_friendly_name 0x0007
   @feature_wireless_device_status 0x1D4B
+
+  # HID++ 1.0 Registers
+  @register_receiver_connection 0x02
+  # RECEIVER_INFO is a long register (0x2B5 = 0x200 | 0xB5)
+  @register_receiver_info 0x2B5
+  @register_bolt_pairing 0x2C1
+  @register_bolt_unique_id 0x2FB
+
+  # Receiver info sub-registers (Unifying)
+  @sub_register_pairing_info 0x20
+  @sub_register_extended_pairing_info 0x30
+  @sub_register_device_name 0x40
+
+  # Bolt receiver sub-registers
+  @sub_register_bolt_pairing_info 0x50
+  @sub_register_bolt_device_name 0x60
 
   # Message sizes
   @short_message_size 20
@@ -29,7 +46,18 @@ defmodule LogitechReceiver.HIDpp do
 
   def feature_root, do: @feature_root
   def feature_device_name, do: @feature_device_name
+  def feature_device_friendly_name, do: @feature_device_friendly_name
   def feature_wireless_device_status, do: @feature_wireless_device_status
+
+  def register_receiver_connection, do: @register_receiver_connection
+  def register_receiver_info, do: @register_receiver_info
+  def register_bolt_pairing, do: @register_bolt_pairing
+  def register_bolt_unique_id, do: @register_bolt_unique_id
+  def sub_register_pairing_info, do: @sub_register_pairing_info
+  def sub_register_extended_pairing_info, do: @sub_register_extended_pairing_info
+  def sub_register_device_name, do: @sub_register_device_name
+  def sub_register_bolt_pairing_info, do: @sub_register_bolt_pairing_info
+  def sub_register_bolt_device_name, do: @sub_register_bolt_device_name
 
   def short_message_size, do: @short_message_size
   def long_message_size, do: @long_message_size

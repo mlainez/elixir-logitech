@@ -90,7 +90,8 @@ defmodule LogitechReceiver.HID do
     try do
       feature_high = (feature_id >>> 8) &&& 0xFF
       feature_low = feature_id &&& 0xFF
-      func_and_id = (function <<< 4) ||| 0
+      sw_id = next_sw_id()
+      func_and_id = (function <<< 4) ||| sw_id
 
       request_data = <<feature_high, feature_low, func_and_id>> <> data
 
@@ -128,6 +129,54 @@ defmodule LogitechReceiver.HID do
     end
   end
 
+  @doc "Read HID++ 2.0 data by feature index (short/long automatically)"
+  @spec read_hidpp20_index(device_handle, integer(), integer(), integer(), binary()) ::
+          {:ok, binary()} | {:error, String.t()}
+  def read_hidpp20_index(device_path, device_id, feature_index, function, data \\ <<>>)
+      when is_binary(device_path) and is_integer(device_id) and is_integer(feature_index) do
+    try do
+      sw_id = next_sw_id()
+      func_and_id = (function <<< 4) ||| sw_id
+      request_data = <<feature_index &&& 0xFF, func_and_id>> <> data
+
+      {report_id, padded} =
+        if byte_size(request_data) <= 5 do
+          padding = <<0::((5 - byte_size(request_data)) * 8)>>
+          {0x10, request_data <> padding}
+        else
+          padding = <<0::((18 - byte_size(request_data)) * 8)>>
+          {0x11, request_data <> padding}
+        end
+
+      request = <<report_id, device_id>> <> padded
+
+      unless String.starts_with?(device_path, "/dev/hidraw") do
+        Logger.warning("Invalid device path: #{device_path}")
+        {:error, "Invalid device path"}
+      else
+        case hid_io_sync(device_path, request) do
+          {:ok, response} ->
+            case response do
+              # Strip HID++ 2.0 header: report_id, device_id, feature_index, func/sw_id
+              <<_rep::8, ^device_id::8, ^feature_index::8, _func_sw::8, params::binary>> ->
+                {:ok, params}
+
+              # Some devices echo feature index but not func; return raw
+              _ ->
+                {:ok, response}
+            end
+
+          error ->
+            error
+        end
+      end
+    rescue
+      e ->
+        Logger.error("Exception in HID++ 2.0 read: #{inspect(e)}")
+        {:error, inspect(e)}
+    end
+  end
+
   @doc "Write HID++ feature data"
   @spec write_hid_data(device_handle, integer(), integer(), binary()) ::
           :ok | {:error, String.t()}
@@ -135,7 +184,8 @@ defmodule LogitechReceiver.HID do
     try do
       feature_high = (feature_id >>> 8) &&& 0xFF
       feature_low = feature_id &&& 0xFF
-      func_and_id = (function <<< 4) ||| 0
+      sw_id = next_sw_id()
+      func_and_id = (function <<< 4) ||| sw_id
 
       request_data = <<feature_high, feature_low, func_and_id>> <> data
 
@@ -162,6 +212,48 @@ defmodule LogitechReceiver.HID do
     rescue
       e ->
         Logger.error("Exception in HID++ write: #{inspect(e)}")
+        {:error, inspect(e)}
+    end
+  end
+
+  @doc "Read HID++ 1.0 register (for device enumeration on receiver)"
+  @spec read_register(device_handle, integer(), integer()) ::
+          {:ok, binary()} | {:error, String.t()}
+  def read_register(device_path, register, sub_register \\ 0x00) when is_binary(device_path) do
+    try do
+      # HID++ 1.0 register read: use device 0xFF (receiver) for register access
+      # Always use short message format (0x10) for register reads
+      # For all registers: request_id = 0x8100 | (register & 0x2FF)
+      # This handles both short (0x02) and long (0x2B5) registers
+      request_id = 0x8100 ||| (register &&& 0x2FF)
+
+      request_high = (request_id >>> 8) &&& 0xFF
+      request_low = request_id &&& 0xFF
+
+      # Always use short message format (7 bytes)
+      request = <<0x10, 0xFF, request_high, request_low, sub_register, 0x00, 0x00>>
+
+      Logger.debug(
+        "HID++ 1.0 register read: register=0x#{Integer.to_string(register, 16)}, sub=0x#{Integer.to_string(sub_register, 16)}"
+      )
+
+      unless String.starts_with?(device_path, "/dev/hidraw") do
+        Logger.warning("Invalid device path: #{device_path}")
+        {:error, "Invalid device path"}
+      else
+        # Use hid_io_sync directly to get the full response without stripping headers
+        case hid_io_sync(device_path, request) do
+          {:ok, response} ->
+            Logger.debug("HID++ 1.0 register response: #{byte_size(response)} bytes")
+            {:ok, response}
+
+          error ->
+            error
+        end
+      end
+    rescue
+      e ->
+        Logger.error("Exception in HID++ 1.0 register read: #{inspect(e)}")
         {:error, inspect(e)}
     end
   end
@@ -198,6 +290,21 @@ defmodule LogitechReceiver.HID do
   # Opens device, writes request, waits for response, closes device
   def hid_io_sync(_device_path, _request) do
     :erlang.nif_error(:nif_not_loaded)
+  end
+
+  # Rotate HID++ software ID (0x02-0x0F) per request to match device expectations
+  # and avoid collisions with notification SW IDs.
+  defp next_sw_id do
+    current = Process.get(:hid_sw_id, 0x01)
+
+    next =
+      case current do
+        0x0F -> 0x02
+        value -> value + 1
+      end
+
+    Process.put(:hid_sw_id, next)
+    next
   end
 
   @doc "List all connected HID devices matching Logitech vendor ID"
