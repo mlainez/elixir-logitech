@@ -25,7 +25,6 @@ defmodule LogitechReceiver.Receiver do
     defstruct [
       :path,
       :device_handle,
-      :device_number,
       :name,
       :receiver_type,
       :activity_counter,
@@ -67,6 +66,48 @@ defmodule LogitechReceiver.Receiver do
         }}
       error -> error
     end
+  end
+
+  @doc """
+  Get a receiver.
+  
+  Can be called with:
+  - A receiver path string: `get_receiver("/dev/hidraw9")`
+  - An index (0-based): `get_receiver(0)` for the first receiver
+  
+  Returns public information about the receiver.
+  """
+  def get_receiver(receiver_identifier) do
+    LogitechReceiver.ReceiverManager.get_receiver(receiver_identifier)
+  end
+
+  @doc """
+  List paired devices on this receiver.
+
+  Can be called with:
+  - A receiver path string: `list_paired_devices("/dev/hidraw9")`
+  - An index (0-based): `list_paired_devices(0)` for the first receiver
+
+  Returns information about devices paired to the receiver.
+  """
+  def list_paired_devices(receiver_index) when is_integer(receiver_index) do
+    case LogitechReceiver.ReceiverManager.list_receivers() do
+      {:ok, receivers} ->
+        case Enum.at(receivers, receiver_index) do
+          nil ->
+            {:error, "Receiver index #{receiver_index} out of range (0-#{length(receivers) - 1})"}
+
+          receiver ->
+            LogitechReceiver.ReceiverManager.list_paired_devices(receiver.path)
+        end
+
+      error ->
+        error
+    end
+  end
+
+  def list_paired_devices(receiver_path) when is_binary(receiver_path) do
+    LogitechReceiver.ReceiverManager.list_paired_devices(receiver_path)
   end
 
   @doc """

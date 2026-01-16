@@ -1,6 +1,6 @@
 # LogitechReceiver - Elixir Implementation
 
-Elixir implementation to detect Logitech device activity on Unifying wireless receivers.
+Elixir implementation to detect Logitech device activity on Unifying and Bolt wireless receivers.
 
 ## About
 
@@ -8,7 +8,8 @@ This project provides a system to monitor Logitech peripherals connected through
 
 - ✅ **Activity detection**: Quickly identify which device is active
 - ✅ **Real-time notifications**: Listen for device status changes
-- ✅ **Multi-device**: Handle multiple receivers in parallel
+- ✅ **Multi-receiver**: Handle multiple receivers in parallel
+- ✅ **Bolt & Unifying**: Automatic detection and support for both receiver types
 - ✅ **Concurrent**: GenServer-based architecture for optimal performance
 - ✅ **C NIF**: POSIX HID raw I/O for maximum throughput
 
@@ -22,8 +23,8 @@ LogitechReceiver/
 ├── hid.ex                      # Low-level communication via C NIF
 ├── config.ex                   # Configuration helpers
 ├── notification_listener.ex    # Notification listener GenServer
-├── device.ex                   # Device GenServer
-├── device_manager.ex           # Device lifecycle management
+├── receiver.ex                 # Receiver GenServer (manages one receiver)
+├── receiver_manager.ex         # Receiver lifecycle management
 └── application.ex              # Application entrypoint
 
 c_src/
@@ -43,7 +44,6 @@ Event: Sent when a device becomes active/inactive
 Notification format:
   - data[1] == 1: Device requests reconfiguration (active)
   - data[2] == 1: Device powered on
-Benefit: Event-driven, automatic detection without polling
 Usage: Passive listening to react to status changes
 ```
 
@@ -59,34 +59,47 @@ When the user interacts with a device (keyboard/mouse):
 5. The application can react (context switch, notification, etc.)
 ```
 
-## C NIF implementation
-
-The module uses a C NIF for HID raw I/O. Erlang `:file` cannot open character devices with the synchronous flags needed, so POSIX `open()`, `write()`, and `read()` with `O_SYNC` are used directly.
-
-```c
-// c_src/hid_nif.c
-int fd = open(device_path, O_RDWR | O_SYNC, 0);
-write(fd, request.data, request.size);
-select(fd + 1, &readfds, NULL, NULL, &tv);  // 100ms timeout
-ssize_t n = read(fd, response, HID_BUFFER_SIZE);
-close(fd);
-```
-
-**Important**: Elixir strings are UTF-8 binaries, not C char lists. The NIF uses `enif_inspect_binary()` to extract binary data.
-
 ## Usage examples
 
-### 1. Listen for device activity
+### 1. List receivers and paired devices
 
 ```elixir
-alias LogitechReceiver.{ReceiverManager, Device}
+alias LogitechReceiver.ReceiverManager
 
-# Discover devices
-{:ok, devices} = ReceiverManager.list_receivers()
+# Discover receivers
+{:ok, receivers} = ReceiverManager.list_receivers()
 
-# Listen to a device's activity
-device_path = "/dev/hidraw9"
-Device.on_status_change(device_path, fn
+# Each receiver contains:
+# %LogitechReceiver.Receiver.Info{
+#   path: "/dev/hidraw9",
+#   name: "hidraw9",
+#   receiver_type: :bolt,  # or :unifying
+#   activity_counter: 0
+# }
+
+# List devices paired to a specific receiver
+{:ok, devices} = ReceiverManager.list_paired_devices("/dev/hidraw9")
+
+# Each device contains:
+# %{
+#   index: 1,
+#   name: "MX Keys S",
+#   device_type: :keyboard,
+#   wpid: "B378"
+# }
+```
+
+### 2. Listen for device activity
+
+```elixir
+alias LogitechReceiver.{ReceiverManager, Receiver}
+
+# Discover receivers
+{:ok, receivers} = ReceiverManager.list_receivers()
+
+# Listen to a receiver's activity
+receiver_path = "/dev/hidraw9"
+Receiver.on_status_change(receiver_path, fn
   {:device_active, device_id} ->
     IO.puts("Device #{device_id} is active!")
 
@@ -98,83 +111,37 @@ end)
 Process.sleep(:infinity)
 ```
 
-### 2. Test script
-
-See `examples/test_device_activity.exs` for a complete example:
-
-```bash
-mix run examples/test_device_activity.exs
-```
-
-## Installation
-
-### System dependencies
-
-The C NIF requires Erlang headers to compile:
-
-```bash
-# Linux (Debian/Ubuntu)
-sudo apt-get install erlang-dev
-
-# Arch Linux
-sudo pacman -S erlang
-
-# macOS
-brew install erlang
-
-# Erlang headers are automatically discovered by the Makefile
-```
-
-### Elixir setup
-
-1. Add to `mix.exs`:
-```elixir
-
-  [
-    {:elixir_make, "~> 0.8", runtime: false}
-  ]
-end
-
-def project do
-  [
-    # ...
-    compilers: [:elixir_make] ++ Mix.compilers(),
-    # ...
-  ]
-end
-```
-
-2. Compile:
-```bash
-mix deps.get
-mix compile
-```
-
-The Makefile automatically builds the C NIF as `priv/hid_nif.so`.
-
 ## Configuration
 
 In `config/config.exs`:
 
 ```elixir
 config :logitech_receiver,
-  device_discovery_interval: 5000,  # Re-scan devices every 5 seconds
-  debug_hid_packets: false,         # Log all HID packets for debugging
-  max_devices: 32
+  scan_interval_ms: 5000,          # Re-scan receivers every 5 seconds
+  debug_hid_packets: false,        # Log all HID packets for debugging
+  max_receivers: 2
 ```
 
 ## Data structures
 
-### Device state
+### Receiver info
+```elixir
+%LogitechReceiver.Receiver.Info{
+  path: "/dev/hidraw9",
+  name: "hidraw9",
+  kind: :receiver,
+  receiver_type: :bolt,  # :bolt or :unifying
+  activity_counter: 0
+}
+```
+
+### Paired device info
 ```elixir
 %{
-  path: "/dev/hidraw0",
-  device_number: 1,
-  name: "Wireless Keyboard K480",
-  kind: :keyboard,
-  activity_counter: 42,
-  callbacks: [...],
-  listener_pid: #PID<0.123.0>
+  index: 1,
+  name: "MX Keys S",
+  device_type: :keyboard,  # :keyboard, :mouse, :touchpad, etc.
+  wpid: "B378"
 }
 ```
 
@@ -183,7 +150,7 @@ config :logitech_receiver,
 Register callbacks to receive changes:
 
 ```elixir
-Device.on_status_change(device_path, fn
+Receiver.on_status_change(receiver_path, fn
   {:device_active, device_id} ->
     IO.puts("Device #{device_id} is active")
 
@@ -199,10 +166,12 @@ end)
 | Aspect | Solaar (Python) | LogitechReceiver (Elixir) |
 |--------|---|---|
 | Concurrency | Threads + GIL | GenServers (no contention) |
-| Scalability | Limited by number of threads | Arbitrary number of devices |
+| Scalability | Limited by threads | Arbitrary number of receivers |
 | HID I/O | Python hidapi binding | C NIF with POSIX raw I/O |
 | Dependencies | Qt, pyudev, hidapi | elixir_make only |
 | Type system | Dynamic | Type-safe with Dialyzer |
+| Bolt support | ✅ | ✅ |
+| Unifying support | ✅ | ✅ |
 
 ## HID++ resources
 
@@ -217,10 +186,11 @@ To be defined based on the original Solaar project (GPL-2.0).
 
 ### Key points
 
-1. **Feature 0x1D4B (WIRELESS_DEVICE_STATUS)**: Notification when the device is active
+1. **Feature 0x1D4B (WIRELESS_DEVICE_STATUS)**: Notification when a device is active
 2. **C NIF**: Needed because Erlang `:file` does not support raw HID I/O
 3. **Elixir binaries**: Strings are UTF-8 binaries, not `char*`
-4. **Registry**: Devices are registered for lookup by path
+4. **Registry**: Receivers are registered for lookup by path
+5. **Bolt & Unifying**: Automatic detection via register 0x2FB probe
 
 ### Error handling
 
@@ -242,8 +212,9 @@ If you run into issues:
 ## Limitations
 
 - Activity detection is limited to the current host (no multi-host tracking)
-- Requires permissions to access hidraw devices
+- Requires permissions to access `/dev/hidraw*` devices
 - Linux/Unix only (POSIX I/O)
+- Only monitors activity through receivers (no direct USB device support)
 
 ## Documentation for Hex.pm
 

@@ -34,6 +34,16 @@ defmodule LogitechReceiver.ReceiverManager do
   end
 
   @doc """
+  List all discovered receivers, raising on error.
+  """
+  def list_receivers! do
+    case list_receivers() do
+      {:ok, receivers} -> receivers
+      {:error, reason} -> raise "Failed to list receivers: #{reason}"
+    end
+  end
+
+  @doc """
   Get a specific receiver by path.
   """
   def get_receiver(receiver_path) do
@@ -49,9 +59,30 @@ defmodule LogitechReceiver.ReceiverManager do
 
   @doc """
   List paired devices on a specific receiver.
+
+  Can be called with:
+  - A receiver path string: `list_paired_devices("/dev/hidraw9")`
+  - An index (0-based): `list_paired_devices(0)` for the first receiver
+
   Returns information about devices paired to the receiver.
   """
-  def list_paired_devices(receiver_path) do
+  def list_paired_devices(receiver_index) when is_integer(receiver_index) do
+    case list_receivers() do
+      {:ok, receivers} ->
+        case Enum.at(receivers, receiver_index) do
+          nil ->
+            {:error, "Receiver index #{receiver_index} out of range (0-#{length(receivers) - 1})"}
+
+          receiver ->
+            GenServer.call(__MODULE__, {:list_paired_devices, receiver.path}, 5000)
+        end
+
+      error ->
+        error
+    end
+  end
+
+  def list_paired_devices(receiver_path) when is_binary(receiver_path) do
     GenServer.call(__MODULE__, {:list_paired_devices, receiver_path}, 5000)
   end
 
@@ -356,106 +387,97 @@ defmodule LogitechReceiver.ReceiverManager do
   defp get_device_name(receiver_path, device_number, receiver_type, wpid) do
     alias LogitechReceiver.{HID, HIDpp}
 
-    # For Bolt devices, first try HID++ 2.0 DEVICE_NAME (feature 0x0005)
-    bolt_name =
+    # Try HID++ 1.0 register first for both Bolt and Unifying (fastest)
+    {register, sub_offset, index_offset} =
       case receiver_type do
         :bolt ->
-          case get_device_name_hidpp20(receiver_path, device_number) do
-            {:ok, name} when is_binary(name) and name != "" -> name
-            other ->
-              Logger.info("Device #{device_number}: HID++ 2.0 name lookup failed #{inspect(other)}")
+          {HIDpp.register_receiver_info(), HIDpp.sub_register_bolt_device_name(), 0}
 
-              case get_device_friendly_name_hidpp20(receiver_path, device_number) do
-                {:ok, friendly} when is_binary(friendly) and friendly != "" -> friendly
-                other_friendly ->
-                  Logger.info(
-                    "Device #{device_number}: HID++ 2.0 friendly name lookup failed #{inspect(other_friendly)}"
-                  )
-
-                  nil
-              end
-          end
-
-        _ ->
-          nil
+        :unifying ->
+          {HIDpp.register_receiver_info(), HIDpp.sub_register_device_name(), -1}
       end
 
-    name_final =
-      if bolt_name do
-        bolt_name
-      else
-        # Fallback to HID++ 1.0 register-based name (works for Unifying and some Bolt devices)
-        {register, sub_offset, index_offset} =
-          case receiver_type do
-            :bolt ->
-              {HIDpp.register_receiver_info(), HIDpp.sub_register_bolt_device_name(), 0}
+    sub_register = sub_offset + device_number + index_offset
 
-            :unifying ->
-              {HIDpp.register_receiver_info(), HIDpp.sub_register_device_name(), -1}
-          end
+    case HID.read_register(receiver_path, register, sub_register) do
+      {:ok, response} when byte_size(response) >= 4 ->
+        case response do
+          <<_report_id, _device_id, _reg_hi, _reg_lo, _sub, name_length, name_data::binary>>
+            when name_length > 0 and name_length <= byte_size(name_data) ->
+            <<name_bytes::binary-size(name_length), _rest::binary>> = name_data
 
-        sub_register = sub_offset + device_number + index_offset
-
-        Logger.info(
-          "Device #{device_number}: attempting HID++ 1.0 register name read (register 0x#{Integer.to_string(register, 16)}, sub 0x#{Integer.to_string(sub_register, 16)})"
-        )
-
-        case HID.read_register(receiver_path, register, sub_register) do
-          {:ok, response} when byte_size(response) >= 4 ->
-            response_hex = response |> :binary.bin_to_list() |> Enum.map(&Integer.to_string(&1, 16)) |> Enum.join(" ")
-            Logger.info("Device #{device_number} name response: [#{response_hex}]")
-
-            case response do
-              <<_report_id, _device_id, _reg_hi, _reg_lo, _sub, name_length, name_data::binary>> ->
-                Logger.info("Device #{device_number}: register name_length=#{name_length}, data_size=#{byte_size(name_data)}")
-
-                if name_length > 0 and name_length <= byte_size(name_data) do
-                  <<name_bytes::binary-size(name_length), _rest::binary>> = name_data
-                  Logger.info("Device #{device_number}: register name raw bytes: [#{Base.encode16(name_bytes)}]")
-
-                  trimmed = String.trim(name_bytes)
-
-                  if trimmed == "" do
-                    Logger.info(
-                      "Device #{device_number}: register name bytes empty after trim (length=#{name_length}, data_size=#{byte_size(name_data)})"
-                    )
-
-                    "Unknown Device"
-                  else
-                    Logger.info("Device #{device_number}: register name found: '#{trimmed}'")
-                    trimmed
-                  end
+            # Validate that it's valid UTF-8 before using it
+            case String.valid?(name_bytes) do
+              true ->
+                trimmed = String.trim(name_bytes)
+                if trimmed != "" and String.printable?(trimmed) do
+                  Logger.debug("Device #{device_number}: got name via HID++ 1.0: '#{trimmed}'")
+                  trimmed
                 else
-                  Logger.info(
-                    "Device #{device_number}: empty or invalid name (length=#{name_length}, data_size=#{byte_size(name_data)})"
-                  )
-
-                  "Unknown Device"
+                  Logger.debug("Device #{device_number}: HID++ 1.0 name empty or non-printable")
+                  try_bolt_hidpp20_name(receiver_path, device_number, receiver_type, wpid)
                 end
 
-              _ ->
-                Logger.info("Device #{device_number}: unexpected name response format")
-                "Unknown Device"
+              false ->
+                Logger.debug("Device #{device_number}: HID++ 1.0 returned invalid UTF-8: #{inspect(name_bytes)}")
+                try_bolt_hidpp20_name(receiver_path, device_number, receiver_type, wpid)
             end
 
-          {:ok, response} ->
-            Logger.info("Device #{device_number}: name response too short (#{byte_size(response)} bytes)")
-            "Unknown Device"
-
-          {:error, reason} ->
-            Logger.info("Device #{device_number}: failed to read name - #{inspect(reason)}")
-            "Unknown Device"
-
           _ ->
-            Logger.info("Device #{device_number}: unexpected name response type")
-            "Unknown Device"
+            try_bolt_hidpp20_name(receiver_path, device_number, receiver_type, wpid)
         end
-      end
 
-    case name_final do
-      "Unknown Device" -> fallback_name_by_wpid(wpid)
-      other -> other
+      _ ->
+        try_bolt_hidpp20_name(receiver_path, device_number, receiver_type, wpid)
     end
+  end
+
+  # Try HID++ 2.0 methods for Bolt devices (slower, fallback)
+  defp try_bolt_hidpp20_name(receiver_path, device_number, receiver_type, wpid) do
+    case receiver_type do
+      :bolt ->
+        # For Bolt, try HID++ 2.0 as fallback with retry
+        name = retry_get_name(fn ->
+          case get_device_name_hidpp20(receiver_path, device_number) do
+            {:ok, name} when is_binary(name) and name != "" ->
+              {:ok, name}
+
+            _ ->
+              case get_device_friendly_name_hidpp20(receiver_path, device_number) do
+                {:ok, friendly} when is_binary(friendly) and friendly != "" ->
+                  {:ok, friendly}
+
+                error ->
+                  error
+              end
+          end
+        end, 2)
+
+        case name do
+          {:ok, n} -> n
+          _ -> fallback_name_by_wpid(wpid)
+        end
+
+      _ ->
+        fallback_name_by_wpid(wpid)
+    end
+  end
+
+  # Retry function for name retrieval with small delays
+  defp retry_get_name(fun, retries) when retries > 0 do
+    case fun.() do
+      {:ok, _} = success ->
+        success
+
+      _error ->
+        Logger.debug("Name retrieval failed, retrying (#{retries} left)...")
+        Process.sleep(50)  # Small delay before retry
+        retry_get_name(fun, retries - 1)
+    end
+  end
+
+  defp retry_get_name(fun, 0) do
+    fun.()
   end
 
   defp fallback_name_by_wpid(_), do: "Unknown Device"
@@ -603,7 +625,8 @@ defmodule LogitechReceiver.ReceiverManager do
               "Device #{device_number}: probing Feature Set index 0x#{Integer.to_string(feature_set_index, 16)}"
             )
 
-            Enum.find_value(0..30, fn slot ->
+            # Limit scan to first 15 slots instead of 30 for speed
+            Enum.find_value(0..14, fn slot ->
               case HID.read_hidpp20_index(receiver_path, device_number, feature_set_index, 0x10, <<slot>>) do
                 {:ok, <<hi, lo, rest::binary>>} ->
                   feature_id_be = (hi <<< 8) ||| lo

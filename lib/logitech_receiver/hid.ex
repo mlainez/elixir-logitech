@@ -154,7 +154,7 @@ defmodule LogitechReceiver.HID do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
-        case hid_io_sync(device_path, request) do
+        case hid_io_sync_with_retry(device_path, request) do
           {:ok, response} ->
             case response do
               # Strip HID++ 2.0 header: report_id, device_id, feature_index, func/sw_id
@@ -241,8 +241,8 @@ defmodule LogitechReceiver.HID do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
-        # Use hid_io_sync directly to get the full response without stripping headers
-        case hid_io_sync(device_path, request) do
+        # Use hid_io_sync_with_retry directly to get the full response without stripping headers
+        case hid_io_sync_with_retry(device_path, request) do
           {:ok, response} ->
             Logger.debug("HID++ 1.0 register response: #{byte_size(response)} bytes")
             {:ok, response}
@@ -264,7 +264,7 @@ defmodule LogitechReceiver.HID do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
-        case hid_io_sync(device_path, request) do
+        case hid_io_sync_with_retry(device_path, request) do
           {:ok, response} ->
             case response do
               # Strip HID++ header: report_id, device_id, feature_hi, feature_lo, func/sw_id
@@ -290,6 +290,25 @@ defmodule LogitechReceiver.HID do
   # Opens device, writes request, waits for response, closes device
   def hid_io_sync(_device_path, _request) do
     :erlang.nif_error(:nif_not_loaded)
+  end
+
+  # Wrapper with retry logic for broken pipe errors
+  defp hid_io_sync_with_retry(device_path, request, retries \\ 2) do
+    case hid_io_sync(device_path, request) do
+      {:error, reason} = error when retries > 0 ->
+        # Retry on broken pipe or connection errors
+        reason_str = to_string(reason)
+        if reason_str =~ "pipe" or reason_str =~ "connection" or reason_str =~ "EPIPE" do
+          Logger.debug("HID IO error (#{reason}), retrying (#{retries} left)...")
+          Process.sleep(10)  # Small delay before retry
+          hid_io_sync_with_retry(device_path, request, retries - 1)
+        else
+          error
+        end
+
+      result ->
+        result
+    end
   end
 
   # Rotate HID++ software ID (0x02-0x0F) per request to match device expectations
