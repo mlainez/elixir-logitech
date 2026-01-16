@@ -1,8 +1,8 @@
-defmodule LogitechReceiver.Device do
+defmodule LogitechReceiver.Receiver do
   @moduledoc """
-  Represents a single Logitech receiver or device.
+  Represents a single Logitech receiver (USB dongle).
 
-  Handles communication with the device and caching of device information.
+  Handles communication with the receiver and monitoring of device activity.
   """
 
   use GenServer
@@ -59,12 +59,12 @@ defmodule LogitechReceiver.Device do
   @impl true
   def init(opts) do
     path = opts[:path]
-    Logger.info("Initializing device: #{path}")
+    Logger.info("Initializing receiver: #{path}")
 
     state = %State{
       path: path,
       device_handle: opts[:device_handle],
-      name: opts[:name] || "Unknown Device",
+      name: opts[:name] || "Unknown Receiver",
       kind: opts[:kind],
       activity_counter: 0,
       callbacks: [],
@@ -133,7 +133,7 @@ defmodule LogitechReceiver.Device do
   # ============================================================================
 
   defp via_tuple(device_path) do
-    {:via, Registry, {LogitechReceiver.Registry, "device:#{device_path}"}}
+    {:via, Registry, {LogitechReceiver.Registry, "receiver:#{device_path}"}}
   end
 
   defp notify_callbacks(callbacks, message) do
@@ -142,7 +142,7 @@ defmodule LogitechReceiver.Device do
         callback.(message)
       rescue
         e ->
-          Logger.error("Exception in device callback: #{inspect(e)}")
+          Logger.error("Exception in receiver callback: #{inspect(e)}")
       end
     end)
   end

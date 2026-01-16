@@ -9,7 +9,7 @@ defmodule LogitechReceiver.ReceiverManager do
   use GenServer
   require Logger
   import Bitwise
-  alias LogitechReceiver.Device
+  alias LogitechReceiver.Receiver
 
   defmodule State do
     defstruct [
@@ -137,7 +137,7 @@ defmodule LogitechReceiver.ReceiverManager do
               # Open the device handle
               case LogitechReceiver.HID.open(path) do
                 {:ok, handle} ->
-                  case Device.start_link(%{
+                  case Receiver.start_link(%{
                     path: path,
                     name: device.name,
                     kind: :receiver,
