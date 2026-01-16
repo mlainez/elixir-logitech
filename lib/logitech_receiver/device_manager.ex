@@ -190,13 +190,17 @@ defmodule LogitechReceiver.DeviceManager do
           <<_report_id, _device_id, _reg_hi, _reg_lo, _param0, connection_count, _rest::binary>> ->
             Logger.info("Receiver has #{connection_count} paired device(s)")
 
-            # Query each device slot (1-6 for HID++ protocol)
+            # Query only the actual number of paired devices instead of all 6 slots
             devices =
-              1..6
-              |> Enum.map(fn device_number ->
-                get_device_pairing_info(receiver_path, device_number, receiver_type)
-              end)
-              |> Enum.filter(&(&1 != nil))
+              if connection_count > 0 do
+                1..connection_count
+                |> Enum.map(fn device_number ->
+                  get_device_pairing_info(receiver_path, device_number, receiver_type)
+                end)
+                |> Enum.filter(&(&1 != nil))
+              else
+                []
+              end
 
             {:ok, devices}
 
