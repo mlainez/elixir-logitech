@@ -69,19 +69,6 @@ defmodule LogitechReceiver.Receiver do
   end
 
   @doc """
-  Get a receiver.
-  
-  Can be called with:
-  - A receiver path string: `get_receiver("/dev/hidraw9")`
-  - An index (0-based): `get_receiver(0)` for the first receiver
-  
-  Returns public information about the receiver.
-  """
-  def get_receiver(receiver_identifier) do
-    LogitechReceiver.ReceiverManager.get_receiver(receiver_identifier)
-  end
-
-  @doc """
   List paired devices on this receiver.
 
   Can be called with:
