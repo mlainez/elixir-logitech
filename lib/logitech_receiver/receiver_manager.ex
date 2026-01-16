@@ -93,8 +93,14 @@ defmodule LogitechReceiver.ReceiverManager do
   def handle_call(:list_receivers, _from, state) do
     receivers_list =
       state.receivers
-      |> Enum.map(fn {path, _pid} -> path end)
-      |> Enum.sort()
+      |> Enum.map(fn {path, _pid} ->
+        case Receiver.get_info(path) do
+          {:ok, info} -> info
+          {:error, _} -> nil
+        end
+      end)
+      |> Enum.filter(&(&1 != nil))
+      |> Enum.sort_by(& &1.path)
 
     {:reply, {:ok, receivers_list}, state}
   end
@@ -140,7 +146,6 @@ defmodule LogitechReceiver.ReceiverManager do
                   case Receiver.start_link(%{
                     path: path,
                     name: device.name,
-                    kind: :receiver,
                     device_handle: handle
                   }) do
                     {:ok, pid} ->

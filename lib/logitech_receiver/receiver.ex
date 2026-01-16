@@ -9,13 +9,25 @@ defmodule LogitechReceiver.Receiver do
   require Logger
   alias LogitechReceiver.{HIDpp, NotificationListener}
 
+  defmodule Info do
+    @moduledoc """
+    Public information about a receiver.
+    """
+    defstruct [
+      :path,
+      :name,
+      :receiver_type,
+      :activity_counter
+    ]
+  end
+
   defmodule State do
     defstruct [
       :path,
       :device_handle,
       :device_number,
       :name,
-      :kind,
+      :receiver_type,
       :activity_counter,
       :callbacks,
       :listener_pid
@@ -42,6 +54,22 @@ defmodule LogitechReceiver.Receiver do
   end
 
   @doc """
+  Get public information about the receiver.
+  """
+  def get_info(device_path) do
+    case get_state(device_path) do
+      {:ok, state} ->
+        {:ok, %Info{
+          path: state.path,
+          name: state.name,
+          receiver_type: state.receiver_type,
+          activity_counter: state.activity_counter
+        }}
+      error -> error
+    end
+  end
+
+  @doc """
   Register a callback for device status changes.
 
   Callback receives messages like:
@@ -61,11 +89,14 @@ defmodule LogitechReceiver.Receiver do
     path = opts[:path]
     Logger.info("Initializing receiver: #{path}")
 
+    # Detect receiver type
+    receiver_type = detect_receiver_type(path)
+
     state = %State{
       path: path,
       device_handle: opts[:device_handle],
       name: opts[:name] || "Unknown Receiver",
-      kind: opts[:kind],
+      receiver_type: receiver_type,
       activity_counter: 0,
       callbacks: [],
       listener_pid: nil
@@ -145,5 +176,28 @@ defmodule LogitechReceiver.Receiver do
           Logger.error("Exception in receiver callback: #{inspect(e)}")
       end
     end)
+  end
+
+  defp detect_receiver_type(receiver_path) do
+    alias LogitechReceiver.{HID, HIDpp}
+
+    # Try to read Bolt unique ID register (0x2FB)
+    # If it succeeds with a long message (0x11), it's a Bolt receiver
+    # If it returns an error (0x8F), it's a Unifying receiver
+    result = HID.read_register(receiver_path, HIDpp.register_bolt_unique_id(), 0x00)
+
+    case result do
+      {:ok, <<0x11, _rest::binary>>} ->
+        Logger.debug("Detected Bolt receiver: #{receiver_path}")
+        :bolt
+
+      {:ok, <<0x10, _device_id, 0x8F, _rest::binary>>} ->
+        Logger.debug("Detected Unifying receiver: #{receiver_path}")
+        :unifying
+
+      _ ->
+        Logger.debug("Could not determine receiver type for #{receiver_path}, defaulting to Unifying")
+        :unifying
+    end
   end
 end
