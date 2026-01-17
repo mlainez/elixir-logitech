@@ -61,25 +61,19 @@ defmodule LogitechReceiver.HID do
     end
   end
 
-  @doc "Write data to a HID device"
-  @spec write(device_handle, report) :: {:ok, integer()} | {:error, String.t()}
-  def write(_device, data) do
-    try do
-      bytes_written = byte_size(data)
-      Logger.debug("Wrote #{bytes_written} bytes to HID device")
-      {:ok, bytes_written}
-    catch
-      _type, reason ->
-        Logger.error("Exception writing to HID device: #{inspect(reason)}")
-        {:error, "Write failed"}
-    end
+  @doc """
+  Write HID request without reading response (like Solaar's write())
+  """
+  def hid_write(_path, _request) do
+    :erlang.nif_error(:nif_not_loaded)
   end
 
-  @doc "Read data from a HID device with timeout"
-  @spec read(device_handle, integer(), integer() | nil) :: {:ok, binary()} | {:error, String.t()}
-  def read(_device, _length, _timeout_ms \\ nil) do
-    Logger.debug("Read from HID device (stub)")
-    {:error, "HID read not yet implemented"}
+  @doc """
+  Read one HID response with timeout (like Solaar's _read())
+  Returns :nil on timeout, {:ok, binary} on success
+  """
+  def hid_read(_path, _timeout_ms) do
+    :erlang.nif_error(:nif_not_loaded)
   end
 
   @doc "Read HID++ feature data"
@@ -288,23 +282,96 @@ defmodule LogitechReceiver.HID do
 
   # NIF function - defined in C
   # Opens device, writes request, waits for response, closes device
-  def hid_io_sync(_device_path, _request) do
+  def hid_io_sync(_device_path, _request, _timeout_ms) do
     :erlang.nif_error(:nif_not_loaded)
   end
 
-  # Wrapper with retry logic for broken pipe errors
-  defp hid_io_sync_with_retry(device_path, request, retries \\ 2) do
-    case hid_io_sync(device_path, request) do
+  @doc """
+  Write + read loop like Solaar's ping()
+  Writes a request, then reads in a loop until finding a matching response or timeout.
+  """
+  def hid_write_read_loop(device_path, request, expected_device, timeout_ms \\ 4000) do
+    # 1. Write the request (like Solaar's write())
+    case hid_write(device_path, request) do
+      :ok ->
+        # 2. Read loop (like Solaar's ping() loop)
+        read_loop_until_match(device_path, expected_device, request, timeout_ms, System.monotonic_time(:millisecond))
+
+      {:error, reason} = error ->
+        Logger.warning("[hid] Write failed: #{inspect(reason)}")
+        error
+    end
+  end
+
+  defp read_loop_until_match(device_path, expected_device, request, total_timeout_ms, start_time) do
+    elapsed = System.monotonic_time(:millisecond) - start_time
+    remaining = total_timeout_ms - elapsed
+
+    if remaining <= 0 do
+      {:error, "timeout"}
+    else
+      # Read one message with remaining timeout
+      case hid_read(device_path, remaining) do
+        :nil ->
+          # Timeout - no more data
+          {:error, "timeout"}
+
+        {:ok, response} when byte_size(response) >= 2 ->
+          # Check if this response is for our device
+          <<_report_id::8, response_device::8, _rest::binary>> = response
+
+          if response_device == expected_device or response_device == 0xFF or response_device == bxor(expected_device, 0xFF) do
+            # This might be our response - return it for validation
+            {:ok, response}
+          else
+            # Not for us, keep reading
+            read_loop_until_match(device_path, expected_device, request, total_timeout_ms, start_time)
+          end
+
+        {:ok, _response} ->
+          # Response too short, keep reading
+          read_loop_until_match(device_path, expected_device, request, total_timeout_ms, start_time)
+
+        {:error, _reason} = error ->
+          error
+      end
+    end
+  end
+
+  @doc "Send a raw HID request with retry logic"
+  def hid_io_sync_with_retry(device_path, request, retries \\ 0) do
+    # Convert binary to list if needed
+    request_list = if is_binary(request), do: :binary.bin_to_list(request), else: request
+
+    Logger.debug("[hid_io] Sending request to #{device_path}: #{length(request_list)} bytes")
+
+    case hid_io_sync(device_path, request_list, 4000) do
       {:error, reason} = error when retries > 0 ->
         # Retry on broken pipe or connection errors
         reason_str = to_string(reason)
+
+        # Broken pipe is expected for non-receiver HID interfaces, so log at debug level
+        log_level = if reason_str =~ "pipe", do: :debug, else: :warning
+        Logger.log(log_level, "[hid_io] HID IO error on #{device_path}: #{inspect(reason)} (retries left: #{retries})")
+
         if reason_str =~ "pipe" or reason_str =~ "connection" or reason_str =~ "EPIPE" do
-          Logger.debug("HID IO error (#{reason}), retrying (#{retries} left)...")
+          Logger.debug("[hid_io] Retrying after transient error...")
           Process.sleep(10)  # Small delay before retry
           hid_io_sync_with_retry(device_path, request, retries - 1)
         else
+          Logger.warning("[hid_io] Non-retryable error: #{inspect(reason)}")
           error
         end
+
+      {:error, reason} = error ->
+        # Final failure - Broken pipe is expected for non-receivers, log at debug
+        log_level = if to_string(reason) =~ "pipe", do: :debug, else: :error
+        Logger.log(log_level, "[hid_io] HID IO failed on #{device_path} after all retries: #{inspect(reason)}")
+        error
+
+      {:ok, response} ->
+        Logger.debug("[hid_io] HID IO success on #{device_path}: #{byte_size(response)} bytes received")
+        {:ok, response}
 
       result ->
         result
@@ -313,6 +380,21 @@ defmodule LogitechReceiver.HID do
 
   # Rotate HID++ software ID (0x02-0x0F) per request to match device expectations
   # and avoid collisions with notification SW IDs.
+  @doc "Get next HID++ software ID for request sequencing (internal use)"
+  def next_sw_id_for_ping do
+    # Each PairedDevice process gets its own sw_id sequence
+    current = Process.get(:ping_sw_id, 0x01)
+
+    next =
+      case current do
+        0x0F -> 0x02
+        value -> value + 1
+      end
+
+    Process.put(:ping_sw_id, next)
+    next
+  end
+
   defp next_sw_id do
     current = Process.get(:hid_sw_id, 0x01)
 

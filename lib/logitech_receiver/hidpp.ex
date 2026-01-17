@@ -14,6 +14,8 @@ defmodule LogitechReceiver.HIDpp do
   @feature_root 0x0000
   @feature_device_name 0x0005
   @feature_device_friendly_name 0x0007
+  @feature_battery_status 0x1000
+  @feature_unified_battery 0x1004
   @feature_wireless_device_status 0x1D4B
 
   # HID++ 1.0 Registers
@@ -47,6 +49,8 @@ defmodule LogitechReceiver.HIDpp do
   def feature_root, do: @feature_root
   def feature_device_name, do: @feature_device_name
   def feature_device_friendly_name, do: @feature_device_friendly_name
+  def feature_battery_status, do: @feature_battery_status
+  def feature_unified_battery, do: @feature_unified_battery
   def feature_wireless_device_status, do: @feature_wireless_device_status
 
   def register_receiver_connection, do: @register_receiver_connection

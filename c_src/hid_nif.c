@@ -1,116 +1,121 @@
-#include "erl_nif.h"
-#include <errno.h>
+#include <erl_nif.h>
 #include <fcntl.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/select.h>
 #include <unistd.h>
+#include <string.h>
+#include <errno.h>
+#include <sys/select.h>
 
-#define HID_BUFFER_SIZE 64
-#define MAX_PATH_LEN 256
+#define HID_BUFFER_SIZE 32
 
-typedef struct {
-    int fd;
-} HidDevice;
+// Write HID request (no read) - like Solaar's write()
+static ERL_NIF_TERM hid_write(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    char path[256];
+    unsigned char request[HID_BUFFER_SIZE];
+    unsigned int request_len;
 
-// Synchronous HID I/O: open -> write -> read -> close
-static ERL_NIF_TERM hid_io_sync(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[])
-{
-    if (argc != 2) {
+    // Check if we can get the path as a string or binary
+    ErlNifBinary path_bin;
+    if (enif_inspect_binary(env, argv[0], &path_bin)) {
+        if (path_bin.size >= sizeof(path)) {
+            return enif_make_badarg(env);
+        }
+        memcpy(path, path_bin.data, path_bin.size);
+        path[path_bin.size] = '\0';
+    } else if (!enif_get_string(env, argv[0], path, sizeof(path), ERL_NIF_LATIN1)) {
         return enif_make_badarg(env);
     }
 
-    // Get device path (binary in Elixir)
-    ErlNifBinary device_bin;
-    if (!enif_inspect_binary(env, argv[0], &device_bin)) {
+    if (!enif_get_list_length(env, argv[1], &request_len) ||
+        request_len > HID_BUFFER_SIZE) {
         return enif_make_badarg(env);
     }
 
-    if (device_bin.size >= MAX_PATH_LEN) {
-        return enif_make_tuple2(env,
-            enif_make_atom(env, "error"),
-            enif_make_string(env, "Device path too long", ERL_NIF_LATIN1));
+    // Convert Erlang list to byte array
+    ERL_NIF_TERM head, tail = argv[1];
+    for (unsigned int i = 0; i < request_len; i++) {
+        if (!enif_get_list_cell(env, tail, &head, &tail)) {
+            return enif_make_badarg(env);
+        }
+        int byte;
+        if (!enif_get_int(env, head, &byte)) {
+            return enif_make_badarg(env);
+        }
+        request[i] = (unsigned char)byte;
     }
 
-    char device_path[MAX_PATH_LEN];
-    memcpy(device_path, device_bin.data, device_bin.size);
-    device_path[device_bin.size] = '\0';
-
-    // Get request data (allow iodata)
-    ErlNifBinary request;
-    if (!enif_inspect_iolist_as_binary(env, argv[1], &request)) {
-        return enif_make_badarg(env);
-    }
-
-    if (request.size == 0 || request.size > 20) {
-        return enif_make_tuple2(env,
-            enif_make_atom(env, "error"),
-            enif_make_string(env, "Invalid request size", ERL_NIF_LATIN1));
-    }
-
-    // Open device with O_RDWR | O_SYNC for synchronous I/O
-    int fd = open(device_path, O_RDWR | O_SYNC | O_CLOEXEC, 0);
+    int fd = open(path, O_RDWR);
     if (fd < 0) {
         return enif_make_tuple2(env,
             enif_make_atom(env, "error"),
             enif_make_string(env, strerror(errno), ERL_NIF_LATIN1));
     }
 
-    // Write request (handle EINTR and partial writes)
-    size_t total_written = 0;
-    while (total_written < request.size) {
-        ssize_t n = write(fd, request.data + total_written, request.size - total_written);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            close(fd);
-            return enif_make_tuple2(env,
-                enif_make_atom(env, "error"),
-                enif_make_string(env, strerror(errno), ERL_NIF_LATIN1));
-        }
-        total_written += (size_t)n;
+    ssize_t written = write(fd, request, request_len);
+    close(fd);
+
+    if (written != (ssize_t)request_len) {
+        return enif_make_tuple2(env,
+            enif_make_atom(env, "error"),
+            enif_make_string(env, "write failed", ERL_NIF_LATIN1));
     }
 
-    // Wait for response with 200ms timeout
-    fd_set readfds;
-    struct timeval tv;
-    FD_ZERO(&readfds);
-    FD_SET(fd, &readfds);
-    tv.tv_sec = 0;
-    tv.tv_usec = 200000;
+    return enif_make_atom(env, "ok");
+}
 
-    int select_result;
-    do {
-        select_result = select(fd + 1, &readfds, NULL, NULL, &tv);
-    } while (select_result < 0 && errno == EINTR);
+// Read one HID response (blocking with timeout) - like Solaar's _read()
+static ERL_NIF_TERM hid_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    char path[256];
+    int timeout_ms;
 
-    if (select_result < 0) {
-        close(fd);
+    // Check if we can get the path as a string or binary
+    ErlNifBinary path_bin;
+    if (enif_inspect_binary(env, argv[0], &path_bin)) {
+        if (path_bin.size >= sizeof(path)) {
+            return enif_make_badarg(env);
+        }
+        memcpy(path, path_bin.data, path_bin.size);
+        path[path_bin.size] = '\0';
+    } else if (!enif_get_string(env, argv[0], path, sizeof(path), ERL_NIF_LATIN1)) {
+        return enif_make_badarg(env);
+    }
+
+    if (!enif_get_int(env, argv[1], &timeout_ms)) {
+        return enif_make_badarg(env);
+    }
+
+    int fd = open(path, O_RDWR);
+    if (fd < 0) {
         return enif_make_tuple2(env,
             enif_make_atom(env, "error"),
             enif_make_string(env, strerror(errno), ERL_NIF_LATIN1));
     }
 
-    if (select_result == 0) {
-        // Timeout - try read anyway (device might respond after timeout)
+    // Wait for data with timeout
+    fd_set readfds;
+    struct timeval tv;
+    FD_ZERO(&readfds);
+    FD_SET(fd, &readfds);
+    tv.tv_sec = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+    int sel = select(fd + 1, &readfds, NULL, NULL, &tv);
+    if (sel < 0) {
         close(fd);
         return enif_make_tuple2(env,
             enif_make_atom(env, "error"),
-            enif_make_string(env, "Timeout", ERL_NIF_LATIN1));
+            enif_make_string(env, strerror(errno), ERL_NIF_LATIN1));
+    }
+    if (sel == 0) {
+        // Timeout - return nil like Solaar
+        close(fd);
+        return enif_make_atom(env, "nil");
     }
 
-    // Read response
     unsigned char response[HID_BUFFER_SIZE];
-    ssize_t bytes_read;
-
-    do {
-        bytes_read = read(fd, response, HID_BUFFER_SIZE);
-    } while (bytes_read < 0 && errno == EINTR);
-
+    ssize_t nread = read(fd, response, sizeof(response));
     close(fd);
 
-    if (bytes_read <= 0) {
+    if (nread < 0) {
         return enif_make_tuple2(env,
             enif_make_atom(env, "error"),
             enif_make_string(env, strerror(errno), ERL_NIF_LATIN1));
@@ -118,20 +123,38 @@ static ERL_NIF_TERM hid_io_sync(ErlNifEnv *env, int argc, const ERL_NIF_TERM arg
 
     // Return response as binary
     ErlNifBinary response_bin;
-    if (!enif_alloc_binary(bytes_read, &response_bin)) {
+    if (!enif_alloc_binary(nread, &response_bin)) {
         return enif_make_tuple2(env,
             enif_make_atom(env, "error"),
             enif_make_string(env, "Memory allocation failed", ERL_NIF_LATIN1));
     }
 
-    memcpy(response_bin.data, response, bytes_read);
+    memcpy(response_bin.data, response, nread);
     return enif_make_tuple2(env,
         enif_make_atom(env, "ok"),
         enif_make_binary(env, &response_bin));
 }
 
+// Legacy combined version for backward compatibility
+static ERL_NIF_TERM hid_io_sync(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    // Call write first
+    ERL_NIF_TERM write_result = hid_write(env, argc, argv);
+    if (!enif_is_atom(env, write_result)) {
+        return write_result; // Return error from write
+    }
+
+    // Then read once with timeout from 3rd argument
+    ERL_NIF_TERM read_args[2];
+    read_args[0] = argv[0]; // path
+    read_args[1] = argv[2]; // timeout
+
+    return hid_read(env, 2, read_args);
+}
+
 static ErlNifFunc nif_funcs[] = {
-    {"hid_io_sync", 2, hid_io_sync}
+    {"hid_write", 2, hid_write},
+    {"hid_read", 2, hid_read},
+    {"hid_io_sync", 3, hid_io_sync}
 };
 
 ERL_NIF_INIT(Elixir.LogitechReceiver.HID, nif_funcs, NULL, NULL, NULL, NULL)
