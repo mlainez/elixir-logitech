@@ -192,8 +192,7 @@ defmodule LogitechReceiver.ReceiverManager do
                       receiver_info = %Receiver.Info{
                         path: path,
                         name: device.name,
-                        receiver_type: :unknown,  # Will be detected by Receiver
-                        activity_counter: 0
+                        receiver_type: :unknown  # Will be detected by Receiver
                       }
                       {Map.put(acc_receivers, path, pid), Map.put(acc_cache, path, receiver_info)}
 

@@ -1,7 +1,7 @@
 LogitechReceiver.Application.start(:normal, [])
 Process.sleep(1500)
 
-receiver_path = "/dev/hidraw2"
+receiver_path = "/dev/hidraw5"
 receiver_manager = Process.whereis(LogitechReceiver.ReceiverManager)
 state = :sys.get_state(receiver_manager)
 receiver_pid = Map.get(state.receivers, receiver_path)
@@ -14,7 +14,7 @@ if receiver_pid do
   IO.puts("Le status devrait passer à offline après 2 échecs (1 seconde)")
   IO.puts("")
 
-  for i <- 1..20 do
+  for i <- 1..100 do
     Process.sleep(500)
 
     receiver_state = :sys.get_state(receiver_pid)

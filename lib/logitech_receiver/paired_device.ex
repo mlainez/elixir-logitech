@@ -262,6 +262,10 @@ defmodule LogitechReceiver.PairedDevice do
   end
 
   defp send_minimal_ping(receiver_path, device_index) do
+    # Like Solaar's ping(): first clear any pending data in the input buffer
+    # This prevents us from reading stale responses (e.g., from device keyboard input)
+    HID.clear_input_buffer(receiver_path)
+
     # Implement Solaar's exact ping method: HID++ 1.0 GET_WIRELESS_DEVICE_STATUS (0x0010)
     # This is the ONLY method Solaar uses to detect if a device is online
 

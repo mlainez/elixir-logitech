@@ -76,6 +76,31 @@ defmodule LogitechReceiver.HID do
     :erlang.nif_error(:nif_not_loaded)
   end
 
+  @doc """
+  Clear the input buffer by reading all pending data with 0 timeout (non-blocking).
+  Used before pings to ensure we don't read stale data from the device.
+  Like Solaar's _read_input_buffer()
+  """
+  def clear_input_buffer(device_path) do
+    clear_buffer_loop(device_path)
+  end
+
+  defp clear_buffer_loop(device_path) do
+    case hid_read(device_path, 0) do
+      :nil ->
+        # No more data in buffer
+        :ok
+
+      {:ok, _data} ->
+        # Consumed one packet, loop to clear more
+        clear_buffer_loop(device_path)
+
+      {:error, _reason} ->
+        # Error reading (probably timeout), stop clearing
+        :ok
+    end
+  end
+
   @doc "Read HID++ feature data"
   @spec read_hid_data(device_handle, integer(), integer(), binary()) ::
           {:ok, binary()} | {:error, String.t()}

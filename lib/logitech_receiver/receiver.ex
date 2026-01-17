@@ -17,8 +17,7 @@ defmodule LogitechReceiver.Receiver do
     defstruct [
       :path,
       :name,
-      :receiver_type,
-      :activity_counter
+      :receiver_type
     ]
   end
 
@@ -28,10 +27,9 @@ defmodule LogitechReceiver.Receiver do
       :device_handle,
       :name,
       :receiver_type,
-      :activity_counter,
+
       :callbacks,
-      :paired_devices,  # Map of device_index -> PairedDevice info
-      :reader_pid,      # PID of the notification reader process
+      :paired_devices,  # Map of device_index -> PairedDevice PID
       :scan_devices_timer  # Timer for periodic device enumeration
     ]
   end
@@ -76,8 +74,7 @@ defmodule LogitechReceiver.Receiver do
         {:ok, %Info{
           path: state.path,
           name: state.name,
-          receiver_type: state.receiver_type,
-          activity_counter: state.activity_counter
+          receiver_type: state.receiver_type
         }}
       error -> error
     end
@@ -135,19 +132,13 @@ defmodule LogitechReceiver.Receiver do
     # Detect receiver type
     receiver_type = detect_receiver_type(path)
 
-    # Start notification reader process
-    receiver_pid = self()
-    reader_pid = spawn_link(fn -> notification_reader_loop(path, receiver_pid) end)
-
     state = %State{
       path: path,
       device_handle: opts[:device_handle],
       name: opts[:name] || "Unknown Receiver",
       receiver_type: receiver_type,
-      activity_counter: 0,
       callbacks: [],
       paired_devices: %{},
-      reader_pid: reader_pid,
       scan_devices_timer: nil
     }
 
@@ -186,38 +177,6 @@ defmodule LogitechReceiver.Receiver do
   end
 
   @impl true
-  def handle_info({:notification, _report_id, device_id, feature, _function, _payload}, state) do
-    # All HID++ notifications indicate device communication
-    # Treat as activity regardless of feature
-    new_counter = state.activity_counter + 1
-    notify_callbacks(state.callbacks, {:device_active, device_id})
-
-    # Mark the paired device as active
-    PairedDevice.mark_active(state.path, device_id)
-
-    # Also send detailed notification for specific handlers
-    cond do
-      feature == HIDpp.feature_wireless_device_status() ->
-        notify_callbacks(state.callbacks, {:device_activity, device_id, new_counter})
-
-      true ->
-        :ok
-    end
-
-    {:noreply, %{state | activity_counter: new_counter}}
-  end
-
-  def handle_info({:device_activity, device_id, _data}, state) do
-    # DJ input message - device is active on current host
-    new_counter = state.activity_counter + 1
-    notify_callbacks(state.callbacks, {:device_active, device_id})
-
-    # Also mark the paired device as active
-    PairedDevice.mark_active(state.path, device_id)
-
-    {:noreply, %{state | activity_counter: new_counter}}
-  end
-
   def handle_info(:scan_paired_devices, state) do
     Logger.info("Scanning paired devices on #{state.path} (receiver_type: #{state.receiver_type})")
 
@@ -276,7 +235,6 @@ defmodule LogitechReceiver.Receiver do
 
   @impl true
   def terminate(_reason, state) do
-    if state.reader_pid && Process.alive?(state.reader_pid), do: Process.exit(state.reader_pid, :shutdown)
     if state.scan_devices_timer, do: Process.cancel_timer(state.scan_devices_timer)
     :ok
   end
@@ -757,41 +715,6 @@ defmodule LogitechReceiver.Receiver do
       0x08 -> :trackball
       0x09 -> :touchpad
       _ -> :unknown
-    end
-  end
-
-  defp notification_reader_loop(device_path, receiver_pid) do
-    case :file.open(String.to_charlist(device_path), [:read, :raw, :binary]) do
-      {:ok, fd} ->
-        Logger.debug("Notification reader started for #{device_path}")
-        notification_read_loop(fd, receiver_pid)
-        :file.close(fd)
-
-      {:error, reason} ->
-        Logger.warning("Failed to open #{device_path} for notifications: #{inspect(reason)}")
-        Process.sleep(5000)
-        notification_reader_loop(device_path, receiver_pid)
-    end
-  end
-
-  defp notification_read_loop(fd, receiver_pid) do
-    case :file.read(fd, 32) do
-      {:ok, data} when byte_size(data) >= 5 ->
-        send(receiver_pid, {:notification_data, data})
-        notification_read_loop(fd, receiver_pid)
-
-      {:ok, _short} ->
-        Process.sleep(50)
-        notification_read_loop(fd, receiver_pid)
-
-      :eof ->
-        Process.sleep(1000)
-        notification_read_loop(fd, receiver_pid)
-
-      {:error, reason} ->
-        Logger.debug("Notification read error: #{inspect(reason)}")
-        Process.sleep(200)
-        notification_read_loop(fd, receiver_pid)
     end
   end
 end
