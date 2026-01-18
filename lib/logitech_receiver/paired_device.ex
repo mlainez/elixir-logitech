@@ -103,6 +103,41 @@ defmodule LogitechReceiver.PairedDevice do
     GenServer.cast(via_tuple(receiver_path, device_index), {:register_callback, callback_fun})
   end
 
+  @doc """
+  Get host information from device (Easy Switch).
+
+  Returns {:ok, host_info} where host_info contains:
+  - num_hosts: Total number of host slots supported (typically 3)
+  - current_host: Current active host index (0-based)
+
+  Returns {:error, :not_supported} if device doesn't support host switching.
+  """
+  def get_host_info(receiver_path, device_index) do
+    GenServer.call(via_tuple(receiver_path, device_index), :get_host_info, 5000)
+  end
+
+  @doc """
+  Change the active host (Easy Switch channel).
+
+  Parameters:
+  - receiver_path: Path to the receiver device (e.g., "/dev/hidraw0")
+  - device_index: Device index (1-6)
+  - host_index: Target host index (0-based, typically 0-2)
+
+  IMPORTANT: The device will immediately switch connection to the target host.
+  After calling this function, the device will disconnect from the current host
+  and connect to the specified host. You will see the device go offline if
+  switching to a different host.
+
+  Returns:
+  - :ok if command was sent successfully
+  - {:error, :not_supported} if device doesn't support host switching
+  - {:error, reason} for other errors
+  """
+  def change_host(receiver_path, device_index, host_index) do
+    GenServer.call(via_tuple(receiver_path, device_index), {:change_host, host_index}, 5000)
+  end
+
   # ============================================================================
   # GenServer Callbacks
   # ============================================================================
@@ -152,6 +187,117 @@ defmodule LogitechReceiver.PairedDevice do
     }
 
     {:reply, {:ok, info}, state}
+  end
+
+  @impl true
+  def handle_call(:get_host_info, _from, state) do
+    alias LogitechReceiver.HIDpp
+
+    # First, get the feature index for CHANGE_HOST (0x1814)
+    case HID.get_feature_index(
+           state.receiver_path,
+           state.device_index,
+           HIDpp.feature_change_host()
+         ) do
+      {:ok, feature_index} ->
+        # Feature is supported, query host info using function 0x00
+        case HID.read_hidpp20_index(
+               state.receiver_path,
+               state.device_index,
+               feature_index,
+               0x00
+             ) do
+          {:ok, <<num_hosts::8, current_host::8, _rest::binary>>} ->
+            host_info = %{
+              num_hosts: num_hosts,
+              current_host: current_host
+            }
+
+            Logger.debug(
+              "Device #{state.device_index} (#{state.name}): #{num_hosts} hosts, current host: #{current_host}"
+            )
+
+            {:reply, {:ok, host_info}, state}
+
+          {:error, reason} = error ->
+            Logger.warning(
+              "Failed to read host info for device #{state.device_index}: #{inspect(reason)}"
+            )
+
+            {:reply, error, state}
+        end
+
+      {:error, :not_supported} = error ->
+        Logger.debug(
+          "Device #{state.device_index} (#{state.name}) does not support host switching"
+        )
+
+        {:reply, error, state}
+
+      {:error, reason} = error ->
+        Logger.warning(
+          "Failed to query CHANGE_HOST feature for device #{state.device_index}: #{inspect(reason)}"
+        )
+
+        {:reply, error, state}
+    end
+  end
+
+  @impl true
+  def handle_call({:change_host, host_index}, _from, state) do
+    alias LogitechReceiver.HIDpp
+
+    Logger.info(
+      "Changing host for device #{state.device_index} (#{state.name}) to host #{host_index}"
+    )
+
+    # First, get the feature index for CHANGE_HOST (0x1814)
+    case HID.get_feature_index(
+           state.receiver_path,
+           state.device_index,
+           HIDpp.feature_change_host()
+         ) do
+      {:ok, feature_index} ->
+        # Feature is supported, send change host command using function 0x01
+        # In HID++ 2.0, function IDs are 4 bits (0-15), so function 1 is the write/set function
+        # IMPORTANT: no_reply must be true because device switches immediately
+        case HID.write_hidpp20_index(
+               state.receiver_path,
+               state.device_index,
+               feature_index,
+               0x01,
+               <<host_index>>,
+               no_reply: true
+             ) do
+          :ok ->
+            Logger.info(
+              "Host change command sent successfully for device #{state.device_index} to host #{host_index}"
+            )
+
+            {:reply, :ok, state}
+
+          {:error, reason} = error ->
+            Logger.warning(
+              "Failed to change host for device #{state.device_index}: #{inspect(reason)}"
+            )
+
+            {:reply, error, state}
+        end
+
+      {:error, :not_supported} = error ->
+        Logger.debug(
+          "Device #{state.device_index} (#{state.name}) does not support host switching"
+        )
+
+        {:reply, error, state}
+
+      {:error, reason} = error ->
+        Logger.warning(
+          "Failed to query CHANGE_HOST feature for device #{state.device_index}: #{inspect(reason)}"
+        )
+
+        {:reply, error, state}
+    end
   end
 
   @impl true

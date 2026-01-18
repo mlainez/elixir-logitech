@@ -221,7 +221,8 @@ defmodule LogitechReceiver.HID do
 
   @doc "Read HID++ 2.0 data by feature index (short/long automatically)"
   @spec read_hidpp20_index(device_handle, integer(), integer(), integer(), binary()) ::
-          {:ok, binary()} | {:error, String.t()}
+          {:ok, binary()}
+          | {:error, {:hidpp_error, integer()} | :wrong_device | :invalid_response | String.t()}
   def read_hidpp20_index(device_path, device_id, feature_index, function, data \\ <<>>)
       when is_binary(device_path) and is_integer(device_id) and is_integer(feature_index) do
     try do
@@ -285,6 +286,177 @@ defmodule LogitechReceiver.HID do
     end
   end
 
+  @doc """
+  Write HID++ 2.0 data by feature index.
+
+  Options:
+  - no_reply: if true, does not wait for a response (used for host change)
+
+  For host change operations, the device switches immediately and cannot reply,
+  so no_reply must be set to true to avoid waiting for a response that will never come.
+  """
+  @spec write_hidpp20_index(device_handle, integer(), integer(), integer(), binary(), keyword()) ::
+          :ok
+          | {:ok, binary()}
+          | {:error, {:hidpp_error, integer()} | :wrong_device | :invalid_response | String.t()}
+  def write_hidpp20_index(
+        device_path,
+        device_id,
+        feature_index,
+        function,
+        data \\ <<>>,
+        opts \\ []
+      )
+      when is_binary(device_path) and is_integer(device_id) and is_integer(feature_index) do
+    try do
+      no_reply = Keyword.get(opts, :no_reply, false)
+      sw_id = next_sw_id()
+      func_and_id = function <<< 4 ||| sw_id
+      request_data = <<feature_index &&& 0xFF, func_and_id>> <> data
+
+      {report_id, padded} =
+        if byte_size(request_data) <= 5 do
+          padding = <<0::(5-byte_size(request_data))*8>>
+          {0x10, request_data <> padding}
+        else
+          padding = <<0::(18-byte_size(request_data))*8>>
+          {0x11, request_data <> padding}
+        end
+
+      request = <<report_id, device_id>> <> padded
+
+      Logger.debug(
+        "HID++ 2.0 write: device=0x#{Integer.to_string(device_id, 16)}, " <>
+          "feature_idx=0x#{Integer.to_string(feature_index, 16)}, " <>
+          "func=0x#{Integer.to_string(function, 16)}, no_reply=#{no_reply}"
+      )
+
+      unless String.starts_with?(device_path, "/dev/hidraw") do
+        Logger.warning("Invalid device path: #{device_path}")
+        {:error, "Invalid device path"}
+      else
+        if no_reply do
+          # For no_reply commands (like host change), just write and return success
+          # The device will not send a response because it switches immediately
+          # Convert binary to list for hid_write NIF
+          request_list = :binary.bin_to_list(request)
+
+          case hid_write(device_path, request_list) do
+            {:ok, _bytes_written} ->
+              Logger.debug("HID++ 2.0 write (no_reply) successful")
+              :ok
+
+            :ok ->
+              # hid_write might return :ok without tuple
+              Logger.debug("HID++ 2.0 write (no_reply) successful")
+              :ok
+
+            error ->
+              Logger.warning("HID++ 2.0 write (no_reply) failed: #{inspect(error)}")
+              error
+          end
+        else
+          # Normal write with response expected
+          case hid_io_sync_with_retry(device_path, request, 3) do
+            {:ok, response} ->
+              case response do
+                # Check for HID++ error response (0x8F in byte 2)
+                <<_rep::8, _response_device::8, 0x8F, _sub_id::8, error_code::8, _rest::binary>> ->
+                  Logger.debug(
+                    "Device #{device_id}: HID++ error response 0x#{Integer.to_string(error_code, 16)}"
+                  )
+
+                  {:error, {:hidpp_error, error_code}}
+
+                # Strip HID++ 2.0 header: report_id, device_id, feature_index, func/sw_id
+                <<_rep::8, response_device::8, ^feature_index::8, _func_sw::8, params::binary>>
+                when response_device == device_id ->
+                  {:ok, params}
+
+                # Wrong device_id in response
+                <<_rep::8, response_device::8, _rest::binary>> ->
+                  Logger.warning(
+                    "Device #{device_id}: got response for device #{response_device} instead"
+                  )
+
+                  {:error, :wrong_device}
+
+                # Response too short or invalid format
+                _ ->
+                  Logger.warning("Device #{device_id}: invalid response format")
+                  {:error, :invalid_response}
+              end
+
+            error ->
+              error
+          end
+        end
+      end
+    rescue
+      e ->
+        Logger.error("Exception in HID++ 2.0 write: #{inspect(e)}")
+        {:error, inspect(e)}
+    end
+  end
+
+  @doc """
+  Get the feature index for a given feature ID.
+
+  Uses HID++ 2.0 ROOT feature (index 0x00) function 0x00 to query
+  the feature index for any feature ID.
+
+  Returns:
+  - {:ok, feature_index} if feature is supported
+  - {:error, :not_supported} if feature is not supported by device
+  - {:error, reason} for other errors
+  """
+  @spec get_feature_index(device_handle, integer(), integer()) ::
+          {:ok, integer()} | {:error, :not_supported | {:hidpp_error, integer()} | String.t()}
+  def get_feature_index(device_path, device_id, feature_id)
+      when is_binary(device_path) and is_integer(device_id) and is_integer(feature_id) do
+    # ROOT feature is always at index 0x00
+    # Function 0x00 of ROOT: GetFeature(featureId) -> featureIndex, featureType, featureVersion
+    feature_id_high = feature_id >>> 8 &&& 0xFF
+    feature_id_low = feature_id &&& 0xFF
+    data = <<feature_id_high, feature_id_low>>
+
+    Logger.debug(
+      "Querying feature index for feature 0x#{Integer.to_string(feature_id, 16)} on device #{device_id}"
+    )
+
+    case read_hidpp20_index(device_path, device_id, 0x00, 0x00, data) do
+      {:ok, <<feature_index::8, _feature_type::8, _feature_version::8, _rest::binary>>} ->
+        Logger.debug(
+          "Feature 0x#{Integer.to_string(feature_id, 16)} found at index 0x#{Integer.to_string(feature_index, 16)}"
+        )
+
+        {:ok, feature_index}
+
+      {:error, {:hidpp_error, error_code}} ->
+        # Error code 0x08 means feature not supported
+        if error_code == 0x08 do
+          Logger.debug(
+            "Feature 0x#{Integer.to_string(feature_id, 16)} not supported by device #{device_id}"
+          )
+
+          {:error, :not_supported}
+        else
+          Logger.warning(
+            "HID++ error 0x#{Integer.to_string(error_code, 16)} querying feature 0x#{Integer.to_string(feature_id, 16)}"
+          )
+
+          {:error, {:hidpp_error, error_code}}
+        end
+
+      {:error, reason} = error ->
+        Logger.warning(
+          "Failed to query feature index for 0x#{Integer.to_string(feature_id, 16)}: #{inspect(reason)}"
+        )
+
+        error
+    end
+  end
+
   @doc "Write HID++ feature data"
   @spec write_hid_data(device_handle, integer(), integer(), binary()) ::
           :ok | {:error, String.t()}
@@ -335,7 +507,7 @@ defmodule LogitechReceiver.HID do
       # Always use short message format (0x10) for register reads
       # Request ID format: 0x8100 | (register & 0x2FF) per Solaar
       # - Registers < 0x200 (bit 9 clear): expect short response (0x10)
-      # - Registers >= 0x200 (bit 9 set): expect long response (0x11)  
+      # - Registers >= 0x200 (bit 9 set): expect long response (0x11)
       request_id = 0x8100 ||| (register &&& 0x2FF)
 
       request_high = request_id >>> 8 &&& 0xFF
