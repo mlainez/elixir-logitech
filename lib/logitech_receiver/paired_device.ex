@@ -14,7 +14,8 @@ defmodule LogitechReceiver.PairedDevice do
   import Bitwise
   alias LogitechReceiver.HID
 
-  @ping_interval_ms 500  # Check status every 500ms - fast enough for responsiveness
+  # Check status every 500ms - fast enough for responsiveness
+  @ping_interval_ms 500
 
   defmodule DeviceInfo do
     @moduledoc """
@@ -38,12 +39,16 @@ defmodule LogitechReceiver.PairedDevice do
       :wpid,
       :device_type,
       :name,
-      :status,              # :online | :offline | :unknown
-      :last_seen,           # Last time we received a response
-      :last_ping,           # Last time we sent a ping
+      # :online | :offline | :unknown
+      :status,
+      # Last time we received a response
+      :last_seen,
+      # Last time we sent a ping
+      :last_ping,
       :ping_timer_ref,
       :callbacks,
-      consecutive_ping_failures: 0  # Count of consecutive failed pings
+      # Count of consecutive failed pings
+      consecutive_ping_failures: 0
     ]
   end
 
@@ -54,7 +59,11 @@ defmodule LogitechReceiver.PairedDevice do
   def start_link(opts) do
     receiver_path = opts[:receiver_path]
     device_index = opts[:device_index]
-    name = {:via, Registry, {LogitechReceiver.Registry, "paired_device:#{receiver_path}:#{device_index}"}}
+
+    name =
+      {:via, Registry,
+       {LogitechReceiver.Registry, "paired_device:#{receiver_path}:#{device_index}"}}
+
     GenServer.start_link(__MODULE__, opts, name: name)
   end
 
@@ -106,7 +115,9 @@ defmodule LogitechReceiver.PairedDevice do
     device_type = opts[:device_type]
     name = opts[:name]
 
-    Logger.info("Starting paired device manager: #{name} (device #{device_index}) on #{receiver_path}")
+    Logger.info(
+      "Starting paired device manager: #{name} (device #{device_index}) on #{receiver_path}"
+    )
 
     state = %State{
       receiver_path: receiver_path,
@@ -150,9 +161,7 @@ defmodule LogitechReceiver.PairedDevice do
     # Notifications update last_seen but DON'T change status
     # Status is determined ONLY by pings to avoid oscillations
     # when device easy-switches (notifications still arrive briefly, but pings fail)
-    new_state = %{state |
-      last_seen: now
-    }
+    new_state = %{state | last_seen: now}
 
     {:noreply, new_state}
   end
@@ -187,6 +196,7 @@ defmodule LogitechReceiver.PairedDevice do
     if state.ping_timer_ref do
       Process.cancel_timer(state.ping_timer_ref)
     end
+
     :ok
   end
 
@@ -195,7 +205,8 @@ defmodule LogitechReceiver.PairedDevice do
   # ============================================================================
 
   defp via_tuple(receiver_path, device_index) do
-    {:via, Registry, {LogitechReceiver.Registry, "paired_device:#{receiver_path}:#{device_index}"}}
+    {:via, Registry,
+     {LogitechReceiver.Registry, "paired_device:#{receiver_path}:#{device_index}"}}
   end
 
   defp perform_ping(state) do
@@ -212,11 +223,12 @@ defmodule LogitechReceiver.PairedDevice do
 
         Logger.debug("Device #{state.device_index} (#{state.name}) is online")
 
-        new_state = %{state |
-          status: new_status,
-          last_seen: now,
-          last_ping: now,
-          consecutive_ping_failures: 0
+        new_state = %{
+          state
+          | status: new_status,
+            last_seen: now,
+            last_ping: now,
+            consecutive_ping_failures: 0
         }
 
         # Notify callbacks if status changed
@@ -237,12 +249,15 @@ defmodule LogitechReceiver.PairedDevice do
           old_status = state.status
           new_status = :offline
 
-          Logger.info("Device #{state.device_index} (#{state.name}) marked offline (#{new_failures} consecutive ping failures)")
+          Logger.info(
+            "Device #{state.device_index} (#{state.name}) marked offline (#{new_failures} consecutive ping failures)"
+          )
 
-          new_state = %{state |
-            status: new_status,
-            last_ping: now,
-            consecutive_ping_failures: new_failures
+          new_state = %{
+            state
+            | status: new_status,
+              last_ping: now,
+              consecutive_ping_failures: new_failures
           }
 
           # Notify callbacks if status changed
@@ -253,18 +268,23 @@ defmodule LogitechReceiver.PairedDevice do
           new_state
         else
           # Still online/unknown, just increment counter
-          %{state |
-            last_ping: now,
-            consecutive_ping_failures: new_failures
-          }
+          %{state | last_ping: now, consecutive_ping_failures: new_failures}
         end
     end
   end
 
   defp send_minimal_ping(receiver_path, device_index) do
     # Like Solaar's ping(): first clear any pending data in the input buffer
-    # This prevents us from reading stale responses (e.g., from device keyboard input)
-    HID.clear_input_buffer(receiver_path)
+    # IMPORTANT: While clearing, preserve HID++ notifications by forwarding them
+    # to the receiver. This prevents losing connection status changes during
+    # buffer clearing when the device is actively being used (e.g., mouse movement).
+    notification_callback = fn data ->
+      # Forward buffered notifications to the receiver for processing
+      # This matches Solaar's behavior of preserving notifications during buffer clear
+      LogitechReceiver.Receiver.handle_buffered_notification(receiver_path, data)
+    end
+
+    HID.clear_input_buffer(receiver_path, notification_callback)
 
     # Implement Solaar's exact ping method: HID++ 1.0 GET_WIRELESS_DEVICE_STATUS (0x0010)
     # This is the ONLY method Solaar uses to detect if a device is online
@@ -275,50 +295,176 @@ defmodule LogitechReceiver.PairedDevice do
 
     # Build request_id: 0x0010 | sw_id (matches Solaar exactly)
     request_id = 0x0010 ||| sw_id
-    request_high = (request_id >>> 8) &&& 0xFF
+    request_high = request_id >>> 8 &&& 0xFF
     request_low = request_id &&& 0xFF
 
     # HID++ 1.0 short message: [0x10, device_index, request_hi, request_lo, 0, 0, marker]
     request = <<0x10, device_index, request_high, request_low, 0x00, 0x00, marker_byte>>
 
-    Logger.debug("Pinging device #{device_index} with marker 0x#{Integer.to_string(marker_byte, 16)}")
+    Logger.debug(
+      "Pinging device #{device_index} with marker 0x#{Integer.to_string(marker_byte, 16)}"
+    )
 
-    # Send request and read response
-    case HID.hid_io_sync_with_retry(receiver_path, request, 0) do
-      {:ok, response} ->
-        # Validate response matches our request
-        case response do
-          # HID++ 2.0 success response
-          <<_report_id, _dev_id, ^request_high, ^request_low, _p1, _p2, ^marker_byte, _rest::binary>> ->
-            Logger.debug("Device #{device_index} ping SUCCESS (marker matched)")
-            {:ok, :online}
+    # Write the ping request
+    request_list = :binary.bin_to_list(request)
 
-          # HID++ 1.0 error response (0x8F = error)
-          <<_report_id, _dev_id, 0x8F, ^request_high, ^request_low, error_code, _rest::binary>> ->
-            cond do
-              # Error 0x02 = INVALID_SUB_ID - valid HID++ 1.0 device
-              error_code == 0x02 ->
-                Logger.debug("Device #{device_index} ping SUCCESS (HID++ 1.0)")
-                {:ok, :online}
-
-              # Error 0x06 = RESOURCE_ERROR or 0x0A = CONNECTION_REQUEST_FAILED = device offline
-              error_code in [0x06, 0x0A] ->
-                Logger.debug("Device #{device_index} OFFLINE (error 0x#{Integer.to_string(error_code, 16)})")
-                {:error, :device_offline}
-
-              true ->
-                Logger.debug("Device #{device_index} error 0x#{Integer.to_string(error_code, 16)}")
-                {:error, :ping_error}
-            end
-
-          _ ->
-            Logger.debug("Device #{device_index} unexpected response: #{inspect(response)}")
-            {:error, :unexpected_response}
-        end
+    case HID.hid_write(receiver_path, request_list) do
+      :ok ->
+        # Now loop reading until we find our ping response (like Solaar does)
+        # Forward non-matching messages to notification callback
+        ping_read_loop(
+          receiver_path,
+          device_index,
+          request_high,
+          request_low,
+          marker_byte,
+          # 4 second timeout
+          4000,
+          System.monotonic_time(:millisecond),
+          notification_callback
+        )
 
       {:error, reason} ->
-        Logger.debug("Device #{device_index} ping FAILED: #{inspect(reason)}")
+        Logger.debug("Device #{device_index} ping write FAILED: #{inspect(reason)}")
         {:error, reason}
+    end
+  end
+
+  # Implements Solaar's ping read loop: keep reading until we find the matching response
+  # or timeout. Forward non-matching messages to notifications.
+  defp ping_read_loop(
+         receiver_path,
+         device_index,
+         request_high,
+         request_low,
+         marker_byte,
+         total_timeout_ms,
+         start_time,
+         notification_callback
+       ) do
+    elapsed = System.monotonic_time(:millisecond) - start_time
+    remaining = total_timeout_ms - elapsed
+
+    if remaining <= 0 do
+      Logger.debug("Device #{device_index} ping TIMEOUT")
+      {:error, :timeout}
+    else
+      # Read one message with remaining timeout
+      case HID.hid_read(receiver_path, remaining) do
+        nil ->
+          # Timeout - no more data
+          Logger.debug("Device #{device_index} ping TIMEOUT (no data)")
+          {:error, :timeout}
+
+        {:ok, response} when byte_size(response) >= 2 ->
+          # Check if this response is for our device
+          <<_report_id::8, response_device::8, _rest::binary>> = response
+
+          if response_device == device_index or response_device == 0xFF or
+               response_device == bxor(device_index, 0xFF) do
+            # This is for our device - check if it's our ping response
+            case response do
+              # HID++ 2.0 success response - check request_id and marker match
+              <<_report_id, _dev_id, ^request_high, ^request_low, _p1, _p2, ^marker_byte,
+                _rest::binary>> ->
+                Logger.debug("Device #{device_index} ping SUCCESS (HID++ 2.0, marker matched)")
+                {:ok, :online}
+
+              # HID++ 1.0 error response (0x8F = error) - check request_id matches
+              <<_report_id, _dev_id, 0x8F, ^request_high, ^request_low, error_code,
+                _rest::binary>> ->
+                cond do
+                  # Error 0x02 = INVALID_SUB_ID - valid HID++ 1.0 device
+                  error_code == 0x02 ->
+                    Logger.debug("Device #{device_index} ping SUCCESS (HID++ 1.0)")
+                    {:ok, :online}
+
+                  # Error 0x06 = RESOURCE_ERROR or 0x0A = CONNECTION_REQUEST_FAILED = device offline
+                  error_code in [0x06, 0x0A] ->
+                    Logger.debug(
+                      "Device #{device_index} OFFLINE (error 0x#{Integer.to_string(error_code, 16)})"
+                    )
+
+                    {:error, :device_offline}
+
+                  true ->
+                    Logger.debug(
+                      "Device #{device_index} error 0x#{Integer.to_string(error_code, 16)}"
+                    )
+
+                    {:error, :ping_error}
+                end
+
+              # Not our ping response - forward as notification and keep looping
+              _ ->
+                Logger.debug(
+                  "Device #{device_index} got non-ping response during ping, forwarding and continuing"
+                )
+
+                if HID.is_relevant_message?(response) and notification_callback do
+                  try do
+                    notification_callback.(response)
+                  rescue
+                    e ->
+                      Logger.warning(
+                        "Error in notification callback during ping loop: #{inspect(e)}"
+                      )
+                  end
+                end
+
+                # Keep reading
+                ping_read_loop(
+                  receiver_path,
+                  device_index,
+                  request_high,
+                  request_low,
+                  marker_byte,
+                  total_timeout_ms,
+                  start_time,
+                  notification_callback
+                )
+            end
+          else
+            # Not for our device - forward if relevant and keep reading
+            if HID.is_relevant_message?(response) and notification_callback do
+              try do
+                notification_callback.(response)
+              rescue
+                e ->
+                  Logger.warning("Error in notification callback during ping loop: #{inspect(e)}")
+              end
+            end
+
+            # Keep reading
+            ping_read_loop(
+              receiver_path,
+              device_index,
+              request_high,
+              request_low,
+              marker_byte,
+              total_timeout_ms,
+              start_time,
+              notification_callback
+            )
+          end
+
+        {:ok, _response} ->
+          # Response too short, keep reading
+          ping_read_loop(
+            receiver_path,
+            device_index,
+            request_high,
+            request_low,
+            marker_byte,
+            total_timeout_ms,
+            start_time,
+            notification_callback
+          )
+
+        {:error, reason} ->
+          Logger.debug("Device #{device_index} ping read FAILED: #{inspect(reason)}")
+          {:error, reason}
+      end
     end
   end
 

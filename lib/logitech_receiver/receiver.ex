@@ -27,10 +27,11 @@ defmodule LogitechReceiver.Receiver do
       :device_handle,
       :name,
       :receiver_type,
-
       :callbacks,
-      :paired_devices,  # Map of device_index -> PairedDevice PID
-      :scan_devices_timer  # Timer for periodic device enumeration
+      # Map of device_index -> PairedDevice PID
+      :paired_devices,
+      # Timer for periodic device enumeration
+      :scan_devices_timer
     ]
   end
 
@@ -71,12 +72,15 @@ defmodule LogitechReceiver.Receiver do
   def get_info(device_path) do
     case get_state(device_path) do
       {:ok, state} ->
-        {:ok, %Info{
-          path: state.path,
-          name: state.name,
-          receiver_type: state.receiver_type
-        }}
-      error -> error
+        {:ok,
+         %Info{
+           path: state.path,
+           name: state.name,
+           receiver_type: state.receiver_type
+         }}
+
+      error ->
+        error
     end
   end
 
@@ -118,6 +122,21 @@ defmodule LogitechReceiver.Receiver do
   """
   def on_status_change(device_path, callback_fun) do
     GenServer.cast(via_tuple(device_path), {:register_callback, callback_fun})
+  end
+
+  @doc """
+  Handle a buffered notification that was read during buffer clearing.
+  This allows preserving important HID++ messages that would otherwise be lost.
+  Called from PairedDevice during ping buffer clearing (matches Solaar's behavior).
+  """
+  def handle_buffered_notification(receiver_path, data) do
+    # Send notification data to the receiver GenServer for processing
+    # Use send instead of cast for minimal overhead
+    case Registry.lookup(LogitechReceiver.Registry, "receiver:#{receiver_path}") do
+      [{pid, _}] -> send(pid, {:notification_data, data})
+      # Receiver not found, silently ignore
+      [] -> :ok
+    end
   end
 
   # ============================================================================
@@ -164,9 +183,11 @@ defmodule LogitechReceiver.Receiver do
   end
 
   def handle_call(:list_paired_devices_internal, _from, state) do
-    devices_list = Enum.map(state.paired_devices, fn {_device_index, device_info} ->
-      device_info
-    end)
+    devices_list =
+      Enum.map(state.paired_devices, fn {_device_index, device_info} ->
+        device_info
+      end)
+
     {:reply, {:ok, devices_list}, state}
   end
 
@@ -178,7 +199,9 @@ defmodule LogitechReceiver.Receiver do
 
   @impl true
   def handle_info(:scan_paired_devices, state) do
-    Logger.info("Scanning paired devices on #{state.path} (receiver_type: #{state.receiver_type})")
+    Logger.info(
+      "Scanning paired devices on #{state.path} (receiver_type: #{state.receiver_type})"
+    )
 
     # Cancel existing timer if any
     if state.scan_devices_timer do
@@ -192,14 +215,24 @@ defmodule LogitechReceiver.Receiver do
 
     spawn(fn ->
       Logger.debug("Enumerating paired devices for #{receiver_path} (type: #{receiver_type})")
+
       case enumerate_paired_devices(state) do
         {:ok, devices} ->
-          Logger.info("Found #{length(devices)} paired device(s) on #{receiver_path}: #{inspect(Enum.map(devices, & &1.name))}")
+          Logger.info(
+            "Found #{length(devices)} paired device(s) on #{receiver_path}: #{inspect(Enum.map(devices, & &1.name))}"
+          )
+
           send(receiver_pid, {:paired_devices_enumerated, devices})
+
         {:error, reason} ->
           # Broken pipe is expected for non-receiver HID interfaces (keyboard/mouse interfaces)
-          log_level = if is_list(reason) and to_string(reason) =~ "pipe", do: :debug, else: :warning
-          Logger.log(log_level, "Failed to enumerate paired devices on #{receiver_path}: #{inspect(reason)}")
+          log_level =
+            if is_list(reason) and to_string(reason) =~ "pipe", do: :debug, else: :warning
+
+          Logger.log(
+            log_level,
+            "Failed to enumerate paired devices on #{receiver_path}: #{inspect(reason)}"
+          )
       end
     end)
 
@@ -211,20 +244,27 @@ defmodule LogitechReceiver.Receiver do
     Logger.info("Processing #{length(devices)} enumerated device(s) on #{state.path}")
 
     # Start a PairedDevice GenServer for each device
-    paired_devices = Enum.reduce(devices, state.paired_devices, fn device_info, acc ->
-      Logger.debug("Starting PairedDevice GenServer for #{device_info.name} (index #{device_info.index})")
-      case start_paired_device(state.path, device_info) do
-        {:ok, pid} ->
-          Logger.debug("Successfully started PairedDevice for #{device_info.name}")
-          Map.put(acc, device_info.index, pid)
+    paired_devices =
+      Enum.reduce(devices, state.paired_devices, fn device_info, acc ->
+        Logger.debug(
+          "Starting PairedDevice GenServer for #{device_info.name} (index #{device_info.index})"
+        )
 
-        {:error, reason} ->
-          Logger.warning("Failed to start paired device #{device_info.index} (#{device_info.name}): #{inspect(reason)}")
-          acc
-      end
-    end)
+        case start_paired_device(state.path, device_info) do
+          {:ok, pid} ->
+            Logger.debug("Successfully started PairedDevice for #{device_info.name}")
+            Map.put(acc, device_info.index, pid)
 
-    Logger.info("Paired devices state updated: #{length(paired_devices)} active device(s)")
+          {:error, reason} ->
+            Logger.warning(
+              "Failed to start paired device #{device_info.index} (#{device_info.name}): #{inspect(reason)}"
+            )
+
+            acc
+        end
+      end)
+
+    Logger.info("Paired devices state updated: #{map_size(paired_devices)} active device(s)")
     {:noreply, %{state | paired_devices: paired_devices}}
   end
 
@@ -258,7 +298,10 @@ defmodule LogitechReceiver.Receiver do
 
     case PairedDevice.start_link(opts) do
       {:ok, pid} ->
-        Logger.info("Started paired device manager for #{device_info.name} (device #{device_info.index})")
+        Logger.info(
+          "Started paired device manager for #{device_info.name} (device #{device_info.index})"
+        )
+
         {:ok, pid}
 
       {:error, {:already_started, pid}} ->
@@ -299,7 +342,10 @@ defmodule LogitechReceiver.Receiver do
         :unifying
 
       _ ->
-        Logger.debug("Could not determine receiver type for #{receiver_path}, defaulting to Unifying")
+        Logger.debug(
+          "Could not determine receiver type for #{receiver_path}, defaulting to Unifying"
+        )
+
         :unifying
     end
   end
@@ -314,17 +360,30 @@ defmodule LogitechReceiver.Receiver do
       # HID++ notification (0x10 short, 0x11 long messages)
       <<report_id::8, device_id::8, feature_hi::8, feature_lo::8, function::8, payload::binary>>
       when report_id in [0x10, 0x11] ->
-        feature = (feature_hi <<< 8) ||| feature_lo
+        feature = feature_hi <<< 8 ||| feature_lo
         notify_callbacks(state.callbacks, {:device_activity, device_id, ""})
-        notify_callbacks(state.callbacks, {:notification, report_id, device_id, feature, function, payload})
+
+        notify_callbacks(
+          state.callbacks,
+          {:notification, report_id, device_id, feature, function, payload}
+        )
+
         PairedDevice.mark_active(state.path, device_id)
 
       # Unknown message
       <<report_id::8, device_id::8, rest::binary>> ->
         size = min(byte_size(rest), 10)
         <<sample::binary-size(size), _::binary>> = rest
-        hex_rest = sample |> :binary.bin_to_list() |> Enum.map(&Integer.to_string(&1, 16)) |> Enum.join(" ")
-        Logger.debug("[#{state.path}] Unknown report_id=0x#{Integer.to_string(report_id, 16)} device_id=#{device_id} rest=[#{hex_rest}...]")
+
+        hex_rest =
+          sample
+          |> :binary.bin_to_list()
+          |> Enum.map(&Integer.to_string(&1, 16))
+          |> Enum.join(" ")
+
+        Logger.debug(
+          "[#{state.path}] Unknown report_id=0x#{Integer.to_string(report_id, 16)} device_id=#{device_id} rest=[#{hex_rest}...]"
+        )
 
       _ ->
         :ok
@@ -336,12 +395,18 @@ defmodule LogitechReceiver.Receiver do
 
     # First, read register 0x02 to get connection count
     Logger.debug("[enumerate] Step 1: Reading connection count from #{state.path}")
+
     case HID.read_register(state.path, HIDpp.register_receiver_connection()) do
       {:ok, response} when byte_size(response) >= 6 ->
-        Logger.debug("[enumerate] Step 2: Got connection count response (#{byte_size(response)} bytes)")
+        Logger.debug(
+          "[enumerate] Step 2: Got connection count response (#{byte_size(response)} bytes)"
+        )
+
         case response do
           <<_report_id, _device_id, _reg_hi, _reg_lo, _param0, connection_count, _rest::binary>> ->
-            Logger.debug("[enumerate] Step 3: Receiver #{state.path} has #{connection_count} paired device(s)")
+            Logger.debug(
+              "[enumerate] Step 3: Receiver #{state.path} has #{connection_count} paired device(s)"
+            )
 
             devices =
               if connection_count > 0 do
@@ -384,12 +449,17 @@ defmodule LogitechReceiver.Receiver do
       end
 
     sub_register = sub_offset + device_number + index_offset
-    Logger.debug("[pairing_info] Reading register 0x#{Integer.to_string(register, 16)}, sub 0x#{Integer.to_string(sub_register, 16)}")
+
+    Logger.debug(
+      "[pairing_info] Reading register 0x#{Integer.to_string(register, 16)}, sub 0x#{Integer.to_string(sub_register, 16)}"
+    )
 
     case HID.read_register(state.path, register, sub_register) do
       {:ok, response} when byte_size(response) >= 7 ->
         case {state.receiver_type, response} do
-          {:bolt, <<0x11, _device_id, _reg_hi, _reg_lo, _sub, kind, wpid_lo, wpid_hi, _serial::binary-size(4), _rest::binary>>} ->
+          {:bolt,
+           <<0x11, _device_id, _reg_hi, _reg_lo, _sub, kind, wpid_lo, wpid_hi,
+             _serial::binary-size(4), _rest::binary>>} ->
             wpid = :binary.decode_unsigned(<<wpid_hi, wpid_lo>>, :big)
             device_type = kind &&& 0x0F
 
@@ -404,7 +474,9 @@ defmodule LogitechReceiver.Receiver do
               }
             end
 
-          {:unifying, <<0x11, _device_id, _reg_hi, _reg_lo, _sub, _default_report, wpid_hi, wpid_lo, _res1, _res2, _res3, device_type, _rest::binary>>} ->
+          {:unifying,
+           <<0x11, _device_id, _reg_hi, _reg_lo, _sub, _default_report, wpid_hi, wpid_lo, _res1,
+             _res2, _res3, device_type, _rest::binary>>} ->
             wpid = :binary.decode_unsigned(<<wpid_hi, wpid_lo>>, :big)
 
             if wpid == 0 or wpid == 0xFFFF do
@@ -430,24 +502,35 @@ defmodule LogitechReceiver.Receiver do
   defp get_device_name(state, device_number, wpid) do
     alias LogitechReceiver.{HID, HIDpp}
 
-    {register, sub_offset, index_offset} =
+    {register, sub_offset, index_offset, param} =
       case state.receiver_type do
-        :bolt -> {HIDpp.register_receiver_info(), HIDpp.sub_register_bolt_device_name(), 0}
-        :unifying -> {HIDpp.register_receiver_info(), HIDpp.sub_register_device_name(), -1}
+        # Bolt uses param 0x01 for device name reads (per Solaar)
+        :bolt -> {HIDpp.register_receiver_info(), HIDpp.sub_register_bolt_device_name(), 0, 0x01}
+        :unifying -> {HIDpp.register_receiver_info(), HIDpp.sub_register_device_name(), -1, 0x00}
       end
 
     sub_register = sub_offset + device_number + index_offset
 
-    case HID.read_register(state.path, register, sub_register) do
+    Logger.debug(
+      "Device #{device_number}: reading name from register 0x#{Integer.to_string(register, 16)}, sub 0x#{Integer.to_string(sub_register, 16)}, param 0x#{Integer.to_string(param, 16)}"
+    )
+
+    case HID.read_register(state.path, register, sub_register, param) do
       {:ok, response} when byte_size(response) >= 4 ->
+        Logger.debug(
+          "Device #{device_number}: HID++ 1.0 register response: #{Base.encode16(response)}"
+        )
+
         case response do
-          <<_report_id, _device_id, _reg_hi, _reg_lo, _sub, name_length, name_data::binary>>
-            when name_length > 0 and name_length <= byte_size(name_data) ->
+          # Long message format (0x11) with Bolt param (0x01)
+          <<0x11, _device_id, _reg_hi, _reg_lo, _sub, 0x01, name_length, name_data::binary>>
+          when name_length > 0 and name_length <= byte_size(name_data) ->
             # Extract the name bytes
             <<name_bytes::binary-size(name_length), _rest::binary>> = name_data
 
             # Remove only trailing null bytes, not all null bytes
-            cleaned = name_bytes
+            cleaned =
+              name_bytes
               |> :binary.bin_to_list()
               |> Enum.reverse()
               |> Enum.drop_while(&(&1 == 0))
@@ -457,16 +540,106 @@ defmodule LogitechReceiver.Receiver do
             case String.valid?(cleaned) do
               true ->
                 trimmed = String.trim(cleaned)
+
                 if trimmed != "" and String.printable?(trimmed) do
-                  Logger.debug("Device #{device_number}: got name via HID++ 1.0: '#{trimmed}'")
+                  Logger.debug(
+                    "Device #{device_number}: got name via HID++ 1.0 (long, Bolt): '#{trimmed}'"
+                  )
+
                   trimmed
                 else
-                  Logger.debug("Device #{device_number}: HID++ 1.0 name empty or non-printable")
+                  Logger.debug(
+                    "Device #{device_number}: HID++ 1.0 (long, Bolt) name empty or non-printable"
+                  )
+
                   try_bolt_hidpp20_name(state.path, device_number, state.receiver_type, wpid)
                 end
 
               false ->
-                Logger.debug("Device #{device_number}: HID++ 1.0 returned invalid UTF-8: #{inspect(name_bytes)}")
+                Logger.debug(
+                  "Device #{device_number}: HID++ 1.0 (long, Bolt) returned invalid UTF-8: #{inspect(name_bytes)}"
+                )
+
+                try_bolt_hidpp20_name(state.path, device_number, state.receiver_type, wpid)
+            end
+
+          # Long message format (0x11) without Bolt param (Unifying format)
+          # In this case, byte 5 is the name_length directly
+          <<0x11, _device_id, _reg_hi, _reg_lo, _sub, name_length, name_data::binary>>
+          when name_length > 0 and name_length <= byte_size(name_data) ->
+            # Extract the name bytes
+            <<name_bytes::binary-size(name_length), _rest::binary>> = name_data
+
+            # Remove only trailing null bytes, not all null bytes
+            cleaned =
+              name_bytes
+              |> :binary.bin_to_list()
+              |> Enum.reverse()
+              |> Enum.drop_while(&(&1 == 0))
+              |> Enum.reverse()
+              |> :binary.list_to_bin()
+
+            case String.valid?(cleaned) do
+              true ->
+                trimmed = String.trim(cleaned)
+
+                if trimmed != "" and String.printable?(trimmed) do
+                  Logger.debug(
+                    "Device #{device_number}: got name via HID++ 1.0 (long, Unifying): '#{trimmed}'"
+                  )
+
+                  trimmed
+                else
+                  Logger.debug(
+                    "Device #{device_number}: HID++ 1.0 (long) name empty or non-printable"
+                  )
+
+                  try_bolt_hidpp20_name(state.path, device_number, state.receiver_type, wpid)
+                end
+
+              false ->
+                Logger.debug(
+                  "Device #{device_number}: HID++ 1.0 (long) returned invalid UTF-8: #{inspect(name_bytes)}"
+                )
+
+                try_bolt_hidpp20_name(state.path, device_number, state.receiver_type, wpid)
+            end
+
+          # Short message format (0x10) - Unifying typically uses this
+          <<0x10, _device_id, _reg_hi, _reg_lo, _sub, name_length, name_data::binary>>
+          when name_length > 0 and name_length <= byte_size(name_data) ->
+            # Extract the name bytes
+            <<name_bytes::binary-size(name_length), _rest::binary>> = name_data
+
+            # Remove only trailing null bytes, not all null bytes
+            cleaned =
+              name_bytes
+              |> :binary.bin_to_list()
+              |> Enum.reverse()
+              |> Enum.drop_while(&(&1 == 0))
+              |> Enum.reverse()
+              |> :binary.list_to_bin()
+
+            case String.valid?(cleaned) do
+              true ->
+                trimmed = String.trim(cleaned)
+
+                if trimmed != "" and String.printable?(trimmed) do
+                  Logger.debug("Device #{device_number}: got name via HID++ 1.0: '#{trimmed}'")
+                  trimmed
+                else
+                  Logger.debug(
+                    "Device #{device_number}: HID++ 1.0 (long, Unifying) name empty or non-printable"
+                  )
+
+                  try_bolt_hidpp20_name(state.path, device_number, state.receiver_type, wpid)
+                end
+
+              false ->
+                Logger.debug(
+                  "Device #{device_number}: HID++ 1.0 (long, Unifying) returned invalid UTF-8: #{inspect(name_bytes)}"
+                )
+
                 try_bolt_hidpp20_name(state.path, device_number, state.receiver_type, wpid)
             end
 
@@ -481,21 +654,25 @@ defmodule LogitechReceiver.Receiver do
 
   defp try_bolt_hidpp20_name(receiver_path, device_number, _receiver_type, wpid) do
     # Try HID++ 2.0 as fallback with retry for both Bolt and Unifying
-    name = retry_get_name(fn ->
-      case get_device_name_hidpp20(receiver_path, device_number) do
-        {:ok, name} when is_binary(name) and name != "" ->
-          {:ok, name}
+    name =
+      retry_get_name(
+        fn ->
+          case get_device_name_hidpp20(receiver_path, device_number) do
+            {:ok, name} when is_binary(name) and name != "" ->
+              {:ok, name}
 
-        _ ->
-          case get_device_friendly_name_hidpp20(receiver_path, device_number) do
-            {:ok, friendly} when is_binary(friendly) and friendly != "" ->
-              {:ok, friendly}
+            _ ->
+              case get_device_friendly_name_hidpp20(receiver_path, device_number) do
+                {:ok, friendly} when is_binary(friendly) and friendly != "" ->
+                  {:ok, friendly}
 
-            error ->
-              error
+                error ->
+                  error
+              end
           end
-      end
-    end, 2)
+        end,
+        2
+      )
 
     case name do
       {:ok, n} -> n
@@ -526,11 +703,15 @@ defmodule LogitechReceiver.Receiver do
 
     case find_feature_index(receiver_path, device_number, HIDpp.feature_device_name()) do
       {:ok, feature_index} ->
-        Logger.info("Device #{device_number}: attempting HID++ 2.0 DEVICE_NAME read at feature index #{feature_index}")
+        Logger.info(
+          "Device #{device_number}: attempting HID++ 2.0 DEVICE_NAME read at feature index #{feature_index}"
+        )
 
         case HID.read_hidpp20_index(receiver_path, device_number, feature_index, 0x00) do
           {:ok, name_info} ->
-            Logger.info("Device #{device_number}: DEVICE_NAME info response: [#{Base.encode16(name_info)}]")
+            Logger.info(
+              "Device #{device_number}: DEVICE_NAME info response: [#{Base.encode16(name_info)}]"
+            )
 
             case name_info do
               <<name_length, _max_length, _rest::binary>> when name_length > 0 ->
@@ -541,12 +722,17 @@ defmodule LogitechReceiver.Receiver do
 
                 case HID.read_hidpp20_index(receiver_path, device_number, feature_index, 0x01) do
                   {:ok, name_data} ->
-                    Logger.info("Device #{device_number}: function 0x01 response (#{byte_size(name_data)} bytes): [#{Base.encode16(name_data)}]")
+                    Logger.info(
+                      "Device #{device_number}: function 0x01 response (#{byte_size(name_data)} bytes): [#{Base.encode16(name_data)}]"
+                    )
 
                     trimmed = name_data |> String.trim(<<0>>) |> String.trim()
 
                     if trimmed == "" do
-                      Logger.info("Device #{device_number}: function 0x01 returned empty after trim")
+                      Logger.info(
+                        "Device #{device_number}: function 0x01 returned empty after trim"
+                      )
+
                       fetch_hidpp20_name(receiver_path, device_number, feature_index, name_length)
                     else
                       Logger.info("Device #{device_number}: function 0x01 name: '#{trimmed}'")
@@ -554,7 +740,10 @@ defmodule LogitechReceiver.Receiver do
                     end
 
                   {:error, reason} ->
-                    Logger.info("Device #{device_number}: function 0x01 failed: #{inspect(reason)}, trying offset-based")
+                    Logger.info(
+                      "Device #{device_number}: function 0x01 failed: #{inspect(reason)}, trying offset-based"
+                    )
+
                     fetch_hidpp20_name(receiver_path, device_number, feature_index, name_length)
                 end
 
@@ -563,12 +752,18 @@ defmodule LogitechReceiver.Receiver do
                 {:error, :zero_length}
 
               other ->
-                Logger.info("Device #{device_number}: unexpected name info format: [#{Base.encode16(other)}]")
+                Logger.info(
+                  "Device #{device_number}: unexpected name info format: [#{Base.encode16(other)}]"
+                )
+
                 {:error, :bad_name_info}
             end
 
           {:error, reason} ->
-            Logger.info("Device #{device_number}: HID++ 2.0 name info read failed: #{inspect(reason)}")
+            Logger.info(
+              "Device #{device_number}: HID++ 2.0 name info read failed: #{inspect(reason)}"
+            )
+
             {:error, reason}
         end
 
@@ -583,7 +778,9 @@ defmodule LogitechReceiver.Receiver do
 
     case find_feature_index(receiver_path, device_number, HIDpp.feature_device_friendly_name()) do
       {:ok, feature_index} ->
-        Logger.info("Device #{device_number}: attempting HID++ 2.0 DEVICE_FRIENDLY_NAME read at feature index #{feature_index}")
+        Logger.info(
+          "Device #{device_number}: attempting HID++ 2.0 DEVICE_FRIENDLY_NAME read at feature index #{feature_index}"
+        )
 
         case HID.read_hidpp20_index(receiver_path, device_number, feature_index, 0x00) do
           {:ok, _info} ->
@@ -592,7 +789,9 @@ defmodule LogitechReceiver.Receiver do
 
             case HID.read_hidpp20_index(receiver_path, device_number, feature_index, 0x01) do
               {:ok, name_data} ->
-                Logger.info("Device #{device_number}: friendly name function 0x01 response (#{byte_size(name_data)} bytes): [#{Base.encode16(name_data)}]")
+                Logger.info(
+                  "Device #{device_number}: friendly name function 0x01 response (#{byte_size(name_data)} bytes): [#{Base.encode16(name_data)}]"
+                )
 
                 trimmed = name_data |> String.trim(<<0>>) |> String.trim()
 
@@ -605,17 +804,26 @@ defmodule LogitechReceiver.Receiver do
                 end
 
               {:error, reason} ->
-                Logger.info("Device #{device_number}: friendly name function 0x01 failed: #{inspect(reason)}")
+                Logger.info(
+                  "Device #{device_number}: friendly name function 0x01 failed: #{inspect(reason)}"
+                )
+
                 {:error, reason}
             end
 
           {:error, reason} ->
-            Logger.info("Device #{device_number}: friendly name info read failed: #{inspect(reason)}")
+            Logger.info(
+              "Device #{device_number}: friendly name info read failed: #{inspect(reason)}"
+            )
+
             {:error, reason}
         end
 
       error ->
-        Logger.info("Device #{device_number}: feature index lookup failed for friendly name: #{inspect(error)}")
+        Logger.info(
+          "Device #{device_number}: feature index lookup failed for friendly name: #{inspect(error)}"
+        )
+
         error
     end
   end
@@ -623,20 +831,34 @@ defmodule LogitechReceiver.Receiver do
   defp fetch_hidpp20_name(receiver_path, device_number, feature_index, name_length) do
     alias LogitechReceiver.HID
 
-    Logger.info("Device #{device_number}: fetching #{name_length} bytes of HID++ 2.0 name from feature index #{feature_index}")
+    Logger.info(
+      "Device #{device_number}: fetching #{name_length} bytes of HID++ 2.0 name from feature index #{feature_index}"
+    )
 
     name =
       Enum.reduce_while(Stream.iterate(0, &(&1 + 16)), <<>>, fn offset, acc ->
         if byte_size(acc) >= name_length do
           {:halt, acc}
         else
-          case HID.read_hidpp20_index(receiver_path, device_number, feature_index, 0x10, <<offset>>) do
+          case HID.read_hidpp20_index(
+                 receiver_path,
+                 device_number,
+                 feature_index,
+                 0x10,
+                 <<offset>>
+               ) do
             {:ok, fragment} when byte_size(fragment) > 0 ->
-              Logger.debug("Device #{device_number}: name fragment offset=#{offset} size=#{byte_size(fragment)}")
+              Logger.debug(
+                "Device #{device_number}: name fragment offset=#{offset} size=#{byte_size(fragment)}"
+              )
+
               {:cont, acc <> fragment}
 
             {:error, reason} ->
-              Logger.info("Device #{device_number}: name fragment fetch error at offset #{offset}: #{inspect(reason)}")
+              Logger.info(
+                "Device #{device_number}: name fragment fetch error at offset #{offset}: #{inspect(reason)}"
+              )
+
               {:halt, acc}
 
             _other ->
@@ -645,7 +867,9 @@ defmodule LogitechReceiver.Receiver do
         end
       end)
 
-    Logger.info("Device #{device_number}: total name bytes fetched: #{byte_size(name)} (expected: #{name_length})")
+    Logger.info(
+      "Device #{device_number}: total name bytes fetched: #{byte_size(name)} (expected: #{name_length})"
+    )
 
     if byte_size(name) >= name_length do
       trimmed = :binary.part(name, 0, name_length) |> String.trim()
@@ -658,7 +882,10 @@ defmodule LogitechReceiver.Receiver do
         {:ok, trimmed}
       end
     else
-      Logger.info("Device #{device_number}: incomplete name (got #{byte_size(name)}/#{name_length} bytes)")
+      Logger.info(
+        "Device #{device_number}: incomplete name (got #{byte_size(name)}/#{name_length} bytes)"
+      )
+
       {:error, :incomplete_name}
     end
   end
@@ -667,9 +894,18 @@ defmodule LogitechReceiver.Receiver do
     alias LogitechReceiver.HID
 
     # Try ROOT feature (0x0000) first
-    case HID.read_hidpp20_index(receiver_path, device_number, 0x00, 0x00, <<target_feature_id::16-big>>) do
+    case HID.read_hidpp20_index(
+           receiver_path,
+           device_number,
+           0x00,
+           0x00,
+           <<target_feature_id::16-big>>
+         ) do
       {:ok, <<idx, _flags, _version, _rest::binary>>} when idx > 0 ->
-        Logger.debug("Device #{device_number}: ROOT found feature 0x#{Integer.to_string(target_feature_id, 16)} at index #{idx}")
+        Logger.debug(
+          "Device #{device_number}: ROOT found feature 0x#{Integer.to_string(target_feature_id, 16)} at index #{idx}"
+        )
+
         {:ok, idx}
 
       _ ->
@@ -684,10 +920,16 @@ defmodule LogitechReceiver.Receiver do
     # Try common Feature Set indices
     Enum.find_value([0x01, 0x00], fn feature_set_index ->
       Enum.find_value(0..14, fn slot ->
-        case HID.read_hidpp20_index(receiver_path, device_number, feature_set_index, 0x10, <<slot>>) do
+        case HID.read_hidpp20_index(
+               receiver_path,
+               device_number,
+               feature_set_index,
+               0x10,
+               <<slot>>
+             ) do
           {:ok, <<hi, lo, _rest::binary>>} ->
-            feature_id_be = (hi <<< 8) ||| lo
-            feature_id_le = (lo <<< 8) ||| hi
+            feature_id_be = hi <<< 8 ||| lo
+            feature_id_le = lo <<< 8 ||| hi
 
             cond do
               feature_id_be == target_feature_id -> slot

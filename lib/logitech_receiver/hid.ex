@@ -80,20 +80,36 @@ defmodule LogitechReceiver.HID do
   Clear the input buffer by reading all pending data with 0 timeout (non-blocking).
   Used before pings to ensure we don't read stale data from the device.
   Like Solaar's _read_input_buffer()
+
+  Important: While clearing, this preserves and processes relevant HID++ messages
+  (0x10, 0x11, 0x20, 0x21) through the optional notification_callback, while
+  discarding irrelevant data like raw mouse movements. This prevents losing
+  important connection status notifications during buffer clearing.
   """
-  def clear_input_buffer(device_path) do
-    clear_buffer_loop(device_path)
+  def clear_input_buffer(device_path, notification_callback \\ nil) do
+    clear_buffer_loop(device_path, notification_callback)
   end
 
-  defp clear_buffer_loop(device_path) do
+  defp clear_buffer_loop(device_path, notification_callback) do
     case hid_read(device_path, 0) do
-      :nil ->
+      nil ->
         # No more data in buffer
         :ok
 
-      {:ok, _data} ->
-        # Consumed one packet, loop to clear more
-        clear_buffer_loop(device_path)
+      {:ok, data} ->
+        # Check if this is a relevant HID++ or DJ message
+        if is_relevant_message?(data) and notification_callback do
+          # Preserve this message by forwarding it to the notification handler
+          try do
+            notification_callback.(data)
+          rescue
+            e ->
+              Logger.warning("Error in notification callback during buffer clear: #{inspect(e)}")
+          end
+        end
+
+        # Continue clearing buffer
+        clear_buffer_loop(device_path, notification_callback)
 
       {:error, _reason} ->
         # Error reading (probably timeout), stop clearing
@@ -101,29 +117,84 @@ defmodule LogitechReceiver.HID do
     end
   end
 
+  @doc """
+  Check if a HID message is relevant (HID++ or DJ protocol message).
+  Matches Solaar's _is_relevant_message() function.
+
+  Filters messages by report ID and validates message length:
+  - 0x10: HID++ short message (7 bytes)
+  - 0x11: HID++ long message (20 bytes)
+  - 0x20: DJ message (15 bytes)
+  - 0x21: Extended message (32 bytes)
+
+  Returns false for raw mouse/keyboard HID reports and invalid messages.
+  """
+  def is_relevant_message?(data) when is_binary(data) do
+    # Report ID to expected message length mapping
+    report_lengths = %{
+      # HIDPP_SHORT_MESSAGE_ID
+      0x10 => 7,
+      # HIDPP_LONG_MESSAGE_ID
+      0x11 => 20,
+      # DJ_MESSAGE_ID
+      0x20 => 15,
+      # Extended message
+      0x21 => 32
+    }
+
+    case data do
+      <<report_id, _rest::binary>> ->
+        expected_length = Map.get(report_lengths, report_id)
+
+        if expected_length != nil do
+          actual_length = byte_size(data)
+
+          if actual_length == expected_length do
+            true
+          else
+            Logger.warning(
+              "Unexpected message size: report_id 0x#{Integer.to_string(report_id, 16)} " <>
+                "expected #{expected_length} bytes, got #{actual_length} bytes"
+            )
+
+            false
+          end
+        else
+          # Not a relevant report ID (e.g., raw mouse/keyboard data)
+          false
+        end
+
+      _ ->
+        false
+    end
+  end
+
+  def is_relevant_message?(_), do: false
+
   @doc "Read HID++ feature data"
   @spec read_hid_data(device_handle, integer(), integer(), binary()) ::
           {:ok, binary()} | {:error, String.t()}
   def read_hid_data(device_path, feature_id, function, data \\ <<>>)
       when is_binary(device_path) do
     try do
-      feature_high = (feature_id >>> 8) &&& 0xFF
+      feature_high = feature_id >>> 8 &&& 0xFF
       feature_low = feature_id &&& 0xFF
       sw_id = next_sw_id()
-      func_and_id = (function <<< 4) ||| sw_id
+      func_and_id = function <<< 4 ||| sw_id
 
       request_data = <<feature_high, feature_low, func_and_id>> <> data
 
       device_ids = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xFF]
 
       Enum.reduce_while(device_ids, {:error, "no response"}, fn device_id, _acc ->
-        request = if byte_size(request_data) <= 5 do
-          padded_data = request_data <> <<0::((5 - byte_size(request_data)) * 8)>>
-          <<0x10, device_id>> <> padded_data
-        else
-          padded_data = request_data <> <<0::((18 - byte_size(request_data)) * 8)>>
-          <<0x11, device_id>> <> padded_data
-        end
+        request =
+          if byte_size(request_data) <= 5 do
+            padded_data = request_data <> <<0::(5-byte_size(request_data))*8>>
+            <<0x10, device_id>> <> padded_data
+          else
+            padded_data = request_data <> <<0::(18-byte_size(request_data))*8>>
+            <<0x11, device_id>> <> padded_data
+          end
 
         Logger.debug(
           "HID++ read: feature=0x#{Integer.to_string(feature_id, 16)}, func=0x#{Integer.to_string(function, 16)}, size=#{byte_size(request)}, device_id=0x#{Integer.to_string(device_id, 16)}"
@@ -155,15 +226,15 @@ defmodule LogitechReceiver.HID do
       when is_binary(device_path) and is_integer(device_id) and is_integer(feature_index) do
     try do
       sw_id = next_sw_id()
-      func_and_id = (function <<< 4) ||| sw_id
+      func_and_id = function <<< 4 ||| sw_id
       request_data = <<feature_index &&& 0xFF, func_and_id>> <> data
 
       {report_id, padded} =
         if byte_size(request_data) <= 5 do
-          padding = <<0::((5 - byte_size(request_data)) * 8)>>
+          padding = <<0::(5-byte_size(request_data))*8>>
           {0x10, request_data <> padding}
         else
-          padding = <<0::((18 - byte_size(request_data)) * 8)>>
+          padding = <<0::(18-byte_size(request_data))*8>>
           {0x11, request_data <> padding}
         end
 
@@ -173,16 +244,34 @@ defmodule LogitechReceiver.HID do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
-        case hid_io_sync_with_retry(device_path, request) do
+        case hid_io_sync_with_retry(device_path, request, 3) do
           {:ok, response} ->
             case response do
+              # Check for HID++ error response (0x8F in byte 2)
+              <<_rep::8, _response_device::8, 0x8F, _sub_id::8, error_code::8, _rest::binary>> ->
+                Logger.debug(
+                  "Device #{device_id}: HID++ error response 0x#{Integer.to_string(error_code, 16)}"
+                )
+
+                {:error, {:hidpp_error, error_code}}
+
               # Strip HID++ 2.0 header: report_id, device_id, feature_index, func/sw_id
-              <<_rep::8, ^device_id::8, ^feature_index::8, _func_sw::8, params::binary>> ->
+              <<_rep::8, response_device::8, ^feature_index::8, _func_sw::8, params::binary>>
+              when response_device == device_id ->
                 {:ok, params}
 
-              # Some devices echo feature index but not func; return raw
+              # Wrong device_id in response - this is unexpected
+              <<_rep::8, response_device::8, _rest::binary>> ->
+                Logger.warning(
+                  "Device #{device_id}: got response for device #{response_device} instead"
+                )
+
+                {:error, :wrong_device}
+
+              # Response too short or invalid format
               _ ->
-                {:ok, response}
+                Logger.warning("Device #{device_id}: invalid response format")
+                {:error, :invalid_response}
             end
 
           error ->
@@ -201,23 +290,24 @@ defmodule LogitechReceiver.HID do
           :ok | {:error, String.t()}
   def write_hid_data(device_path, feature_id, function, data) when is_binary(device_path) do
     try do
-      feature_high = (feature_id >>> 8) &&& 0xFF
+      feature_high = feature_id >>> 8 &&& 0xFF
       feature_low = feature_id &&& 0xFF
       sw_id = next_sw_id()
-      func_and_id = (function <<< 4) ||| sw_id
+      func_and_id = function <<< 4 ||| sw_id
 
       request_data = <<feature_high, feature_low, func_and_id>> <> data
 
       device_ids = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xFF]
 
       Enum.reduce_while(device_ids, {:error, "no response"}, fn device_id, _acc ->
-        request = if byte_size(request_data) <= 5 do
-          padded_data = request_data <> <<0::((5 - byte_size(request_data)) * 8)>>
-          <<0x10, device_id>> <> padded_data
-        else
-          padded_data = request_data <> <<0::((18 - byte_size(request_data)) * 8)>>
-          <<0x11, device_id>> <> padded_data
-        end
+        request =
+          if byte_size(request_data) <= 5 do
+            padded_data = request_data <> <<0::(5-byte_size(request_data))*8>>
+            <<0x10, device_id>> <> padded_data
+          else
+            padded_data = request_data <> <<0::(18-byte_size(request_data))*8>>
+            <<0x11, device_id>> <> padded_data
+          end
 
         Logger.debug(
           "HID++ write: feature=0x#{Integer.to_string(feature_id, 16)}, func=0x#{Integer.to_string(function, 16)}, size=#{byte_size(request)}, device_id=0x#{Integer.to_string(device_id, 16)}"
@@ -236,32 +326,35 @@ defmodule LogitechReceiver.HID do
   end
 
   @doc "Read HID++ 1.0 register (for device enumeration on receiver)"
-  @spec read_register(device_handle, integer(), integer()) ::
+  @spec read_register(device_handle, integer(), integer(), integer()) ::
           {:ok, binary()} | {:error, String.t()}
-  def read_register(device_path, register, sub_register \\ 0x00) when is_binary(device_path) do
+  def read_register(device_path, register, sub_register \\ 0x00, param \\ 0x00)
+      when is_binary(device_path) do
     try do
       # HID++ 1.0 register read: use device 0xFF (receiver) for register access
       # Always use short message format (0x10) for register reads
-      # For all registers: request_id = 0x8100 | (register & 0x2FF)
-      # This handles both short (0x02) and long (0x2B5) registers
+      # Request ID format: 0x8100 | (register & 0x2FF) per Solaar
+      # - Registers < 0x200 (bit 9 clear): expect short response (0x10)
+      # - Registers >= 0x200 (bit 9 set): expect long response (0x11)  
       request_id = 0x8100 ||| (register &&& 0x2FF)
 
-      request_high = (request_id >>> 8) &&& 0xFF
+      request_high = request_id >>> 8 &&& 0xFF
       request_low = request_id &&& 0xFF
 
       # Always use short message format (7 bytes)
-      request = <<0x10, 0xFF, request_high, request_low, sub_register, 0x00, 0x00>>
+      # For Bolt device names, param is 0x01
+      request = <<0x10, 0xFF, request_high, request_low, sub_register, param, 0x00>>
 
       Logger.debug(
-        "HID++ 1.0 register read: register=0x#{Integer.to_string(register, 16)}, sub=0x#{Integer.to_string(sub_register, 16)}"
+        "HID++ 1.0 register read: register=0x#{Integer.to_string(register, 16)}, sub=0x#{Integer.to_string(sub_register, 16)}, param=0x#{Integer.to_string(param, 16)}"
       )
 
       unless String.starts_with?(device_path, "/dev/hidraw") do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
-        # Use hid_io_sync_with_retry directly to get the full response without stripping headers
-        case hid_io_sync_with_retry(device_path, request) do
+        # Use hid_io_sync_with_retry with 3 retries to handle transient errors like EPIPE
+        case hid_io_sync_with_retry(device_path, request, 3) do
           {:ok, response} ->
             Logger.debug("HID++ 1.0 register response: #{byte_size(response)} bytes")
             {:ok, response}
@@ -283,7 +376,7 @@ defmodule LogitechReceiver.HID do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
-        case hid_io_sync_with_retry(device_path, request) do
+        case hid_io_sync_with_retry(device_path, request, 3) do
           {:ok, response} ->
             case response do
               # Strip HID++ header: report_id, device_id, feature_hi, feature_lo, func/sw_id
@@ -314,13 +407,30 @@ defmodule LogitechReceiver.HID do
   @doc """
   Write + read loop like Solaar's ping()
   Writes a request, then reads in a loop until finding a matching response or timeout.
+  Optionally forwards non-matching relevant HID++ messages to a notification callback.
   """
-  def hid_write_read_loop(device_path, request, expected_device, timeout_ms \\ 4000) do
+  def hid_write_read_loop(
+        device_path,
+        request,
+        expected_device,
+        timeout_ms \\ 4000,
+        notification_callback \\ nil
+      ) do
     # 1. Write the request (like Solaar's write())
-    case hid_write(device_path, request) do
+    # Convert binary to list for NIF
+    request_list = if is_binary(request), do: :binary.bin_to_list(request), else: request
+
+    case hid_write(device_path, request_list) do
       :ok ->
         # 2. Read loop (like Solaar's ping() loop)
-        read_loop_until_match(device_path, expected_device, request, timeout_ms, System.monotonic_time(:millisecond))
+        read_loop_until_match(
+          device_path,
+          expected_device,
+          request,
+          timeout_ms,
+          System.monotonic_time(:millisecond),
+          notification_callback
+        )
 
       {:error, reason} = error ->
         Logger.warning("[hid] Write failed: #{inspect(reason)}")
@@ -328,7 +438,14 @@ defmodule LogitechReceiver.HID do
     end
   end
 
-  defp read_loop_until_match(device_path, expected_device, request, total_timeout_ms, start_time) do
+  defp read_loop_until_match(
+         device_path,
+         expected_device,
+         request,
+         total_timeout_ms,
+         start_time,
+         notification_callback
+       ) do
     elapsed = System.monotonic_time(:millisecond) - start_time
     remaining = total_timeout_ms - elapsed
 
@@ -337,7 +454,7 @@ defmodule LogitechReceiver.HID do
     else
       # Read one message with remaining timeout
       case hid_read(device_path, remaining) do
-        :nil ->
+        nil ->
           # Timeout - no more data
           {:error, "timeout"}
 
@@ -345,17 +462,42 @@ defmodule LogitechReceiver.HID do
           # Check if this response is for our device
           <<_report_id::8, response_device::8, _rest::binary>> = response
 
-          if response_device == expected_device or response_device == 0xFF or response_device == bxor(expected_device, 0xFF) do
+          if response_device == expected_device or response_device == 0xFF or
+               response_device == bxor(expected_device, 0xFF) do
             # This might be our response - return it for validation
             {:ok, response}
           else
-            # Not for us, keep reading
-            read_loop_until_match(device_path, expected_device, request, total_timeout_ms, start_time)
+            # Not for us - if it's a relevant message, forward it to notification callback
+            if is_relevant_message?(response) and notification_callback do
+              try do
+                notification_callback.(response)
+              rescue
+                e ->
+                  Logger.warning("Error in notification callback during read loop: #{inspect(e)}")
+              end
+            end
+
+            # Keep reading
+            read_loop_until_match(
+              device_path,
+              expected_device,
+              request,
+              total_timeout_ms,
+              start_time,
+              notification_callback
+            )
           end
 
         {:ok, _response} ->
           # Response too short, keep reading
-          read_loop_until_match(device_path, expected_device, request, total_timeout_ms, start_time)
+          read_loop_until_match(
+            device_path,
+            expected_device,
+            request,
+            total_timeout_ms,
+            start_time,
+            notification_callback
+          )
 
         {:error, _reason} = error ->
           error
@@ -377,11 +519,16 @@ defmodule LogitechReceiver.HID do
 
         # Broken pipe is expected for non-receiver HID interfaces, so log at debug level
         log_level = if reason_str =~ "pipe", do: :debug, else: :warning
-        Logger.log(log_level, "[hid_io] HID IO error on #{device_path}: #{inspect(reason)} (retries left: #{retries})")
+
+        Logger.log(
+          log_level,
+          "[hid_io] HID IO error on #{device_path}: #{inspect(reason)} (retries left: #{retries})"
+        )
 
         if reason_str =~ "pipe" or reason_str =~ "connection" or reason_str =~ "EPIPE" do
           Logger.debug("[hid_io] Retrying after transient error...")
-          Process.sleep(10)  # Small delay before retry
+          # Small delay before retry
+          Process.sleep(10)
           hid_io_sync_with_retry(device_path, request, retries - 1)
         else
           Logger.warning("[hid_io] Non-retryable error: #{inspect(reason)}")
@@ -391,11 +538,19 @@ defmodule LogitechReceiver.HID do
       {:error, reason} = error ->
         # Final failure - Broken pipe is expected for non-receivers, log at debug
         log_level = if to_string(reason) =~ "pipe", do: :debug, else: :error
-        Logger.log(log_level, "[hid_io] HID IO failed on #{device_path} after all retries: #{inspect(reason)}")
+
+        Logger.log(
+          log_level,
+          "[hid_io] HID IO failed on #{device_path} after all retries: #{inspect(reason)}"
+        )
+
         error
 
       {:ok, response} ->
-        Logger.debug("[hid_io] HID IO success on #{device_path}: #{byte_size(response)} bytes received")
+        Logger.debug(
+          "[hid_io] HID IO success on #{device_path}: #{byte_size(response)} bytes received"
+        )
+
         {:ok, response}
 
       result ->
@@ -442,16 +597,25 @@ defmodule LogitechReceiver.HID do
           hidraw_devices =
             files
             |> Enum.filter(&String.starts_with?(&1, "hidraw"))
-            |> Enum.map(&("/dev/#{&1}"))
+            |> Enum.map(&"/dev/#{&1}")
             |> Enum.map(fn path ->
+              device_info = get_device_info_from_sysfs(path)
+
               %{
                 path: path,
-                vendor_id: 0x046D,
-                name: Path.basename(path)
+                vendor_id: device_info.vendor_id,
+                product_id: device_info.product_id,
+                name: Path.basename(path),
+                syspath: device_info.syspath
               }
             end)
+            |> Enum.filter(fn device ->
+              # Only keep Logitech devices (vendor ID 0x046D)
+              device.vendor_id == 0x046D
+            end)
+            |> filter_duplicate_receivers()
 
-          Logger.debug("Found #{length(hidraw_devices)} HID devices")
+          Logger.debug("Found #{length(hidraw_devices)} Logitech HID devices (after filtering)")
           {:ok, hidraw_devices}
 
         {:error, reason} ->
@@ -463,6 +627,102 @@ defmodule LogitechReceiver.HID do
         Logger.error("Exception enumerating HID devices: #{inspect(reason)}")
         {:error, "Enumeration failed"}
     end
+  end
+
+  # Get device information from sysfs (vendor ID, product ID, device path)
+  defp get_device_info_from_sysfs(hidraw_path) do
+    device_name = Path.basename(hidraw_path)
+    device_symlink = "/sys/class/hidraw/#{device_name}/device"
+    uevent_path = "#{device_symlink}/uevent"
+
+    syspath =
+      case System.cmd("readlink", ["-f", device_symlink], stderr_to_stdout: true) do
+        {path, 0} -> String.trim(path)
+        _ -> nil
+      end
+
+    {vendor_id, product_id} =
+      case File.read(uevent_path) do
+        {:ok, content} ->
+          # Parse HID_ID line: "HID_ID=0003:0000046D:0000C52B"
+          # Format: bus:vendor:product
+          case Regex.run(~r/HID_ID=\w+:(\w+):(\w+)/, content) do
+            [_, vendor_hex, product_hex] ->
+              {String.to_integer(vendor_hex, 16), String.to_integer(product_hex, 16)}
+
+            _ ->
+              {nil, nil}
+          end
+
+        {:error, _} ->
+          {nil, nil}
+      end
+
+    %{
+      syspath: syspath,
+      vendor_id: vendor_id,
+      product_id: product_id
+    }
+  end
+
+  # Filter out child devices and non-primary USB interfaces
+  # A child device has a syspath that contains the parent's syspath plus additional components
+  # For receivers with multiple USB interfaces, we only want interface 2 (:1.2)
+  defp filter_duplicate_receivers(devices) do
+    devices_with_path = Enum.filter(devices, fn dev -> dev.syspath != nil end)
+
+    devices_with_path
+    |> Enum.reject(fn device ->
+      # Check if this device's path contains any other device's path as a prefix
+      # (and is not the same device) - this filters out child HID devices
+      Enum.any?(devices_with_path, fn potential_parent ->
+        device.path != potential_parent.path &&
+          device.syspath != potential_parent.syspath &&
+          String.starts_with?(device.syspath, potential_parent.syspath <> "/")
+      end)
+    end)
+    |> filter_usb_interfaces()
+  end
+
+  # Filter to keep only USB interface 2 (:1.2) for devices that have multiple interfaces
+  # This is needed because Logitech receivers expose multiple USB interfaces,
+  # but only interface 2 supports HID++ communication
+  defp filter_usb_interfaces(devices) do
+    # Group devices by their USB device path (without the interface part)
+    devices
+    |> Enum.group_by(fn device ->
+      # Extract the USB device path by removing the interface-specific suffix
+      # Example: ".../1-4/1-4:1.2/0003:046D:C548.0006" -> ".../1-4/"
+      case Regex.run(~r{(.*/\d+-\d+)/\d+-\d+:(\d+)\.\d+/}, device.syspath) do
+        [_, usb_path, interface_num] -> {usb_path, interface_num}
+        _ -> {device.syspath, nil}
+      end
+    end)
+    |> Enum.flat_map(fn
+      # If there are multiple interfaces for the same USB device, prefer interface 2
+      {{usb_path, _}, devices_on_same_usb} when length(devices_on_same_usb) > 1 ->
+        # Look for interface 2 (:1.2)
+        case Enum.find(devices_on_same_usb, fn dev ->
+               String.contains?(dev.syspath, ":1.2/")
+             end) do
+          nil ->
+            # No interface 2 found, keep the first one
+            Logger.debug("No interface 2 found for USB device #{usb_path}, using first interface")
+            [List.first(devices_on_same_usb)]
+
+          interface_2_device ->
+            # Found interface 2, use it
+            Logger.debug(
+              "Using interface 2 for USB device #{usb_path}: #{interface_2_device.path}"
+            )
+
+            [interface_2_device]
+        end
+
+      # Only one interface or ungroupable device, keep it
+      {_, devices} ->
+        devices
+    end)
   end
 
   @doc "Get information about a device by path"

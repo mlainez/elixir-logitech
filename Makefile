@@ -33,7 +33,7 @@ $(PRIV_DIR):
 
 $(NIF_SO): $(PRIV_DIR) $(C_SRC)
 	$(CC) $(CFLAGS) $(ERL_CFLAGS) -fPIC -c $(C_SRC) -o $(C_SRC_DIR)/hid_nif.o
-	$(CC) -shared $(LDFLAGS) $(ERL_LDFLAGS) -o $(NIF_SO) $(C_SRC_DIR)/hid_nif.o
+	$(CC) -shared $(LDFLAGS) $(ERL_LDFLAGS) -o $(NIF_SO) $(C_SRC_DIR)/hid_nif.o -lpthread
 
 clean:
 	rm -f $(C_SRC_DIR)/*.o $(NIF_SO)
