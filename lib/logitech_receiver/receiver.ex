@@ -426,6 +426,7 @@ defmodule LogitechReceiver.Receiver do
                   get_device_pairing_info(state, device_number)
                 end)
                 |> Enum.filter(&(&1 != nil))
+                |> Enum.uniq_by(& &1.wpid)
               else
                 []
               end
