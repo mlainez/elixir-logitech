@@ -1,5 +1,7 @@
 # LogitechReceiver - Elixir Implementation
 
+![Vibe Code](https://img.shields.io/badge/Status-Vibe%20Code-red)
+
 Elixir implementation for managing Logitech devices on Unifying and Bolt wireless receivers.
 
 ## About
@@ -49,7 +51,7 @@ PairedDevice.on_status_change("/dev/hidraw0", 1, fn msg ->
   case msg do
     {:status_changed, device_idx, :online} ->
       IO.puts("Device #{device_idx} came online")
-    
+
     {:status_changed, device_idx, :offline} ->
       IO.puts("Device #{device_idx} went offline")
   end
@@ -161,9 +163,9 @@ state = :sys.get_state(receiver_manager)
 # Iterate receivers
 for {path, receiver_pid} <- state.receivers do
   receiver_state = :sys.get_state(receiver_pid)
-  
+
   IO.puts("Receiver: #{path} (#{receiver_state.receiver_type})")
-  
+
   # List paired devices
   for {device_idx, device_pid} <- receiver_state.paired_devices do
     device_state = :sys.get_state(device_pid)
@@ -199,17 +201,17 @@ alias LogitechReceiver.PairedDevice
 case PairedDevice.get_host_info("/dev/hidraw5", 1) do
   {:ok, %{num_hosts: num, current_host: current}} ->
     IO.puts("Device has #{num} hosts, currently on #{current}")
-    
+
     # Switch to host 0
     case PairedDevice.change_host("/dev/hidraw5", 1, 0) do
       :ok ->
         IO.puts("Device switching to host 0...")
         # Device will go offline and connect to host 0
-      
+
       {:error, :not_supported} ->
         IO.puts("Device doesn't support host switching")
     end
-  
+
   {:error, :not_supported} ->
     IO.puts("Device doesn't support Easy Switch")
 end
@@ -226,6 +228,22 @@ iex -S mix
 # The application will automatically discover receivers and paired devices
 # Check device status programmatically as shown in the examples above
 ```
+
+### 5. Real-time Monitor
+
+Use the built-in monitor task to view all devices in real-time:
+
+```bash
+mix monitor
+```
+
+This will display a live table showing:
+- All connected receivers and their paths
+- Paired devices with their names, types, and connection status
+- Real-time status updates (online/offline changes)
+- Last update timestamp
+
+The monitor refreshes automatically and shows status changes as they happen. Press `Ctrl+C` to exit.
 
 ## Configuration
 
@@ -334,7 +352,7 @@ Based on Solaar's `ping()` (base.py:617-671):
 **Byte-level format:**
 ```
 [report_id, device_id, feature_idx, func_sw, host_idx, padding...]
- 
+
 Example to switch to host 0:
 [0x10, 0x01, 0x09, 0x13, 0x00, 0x00, 0x00]
   │     │     │     │     │
@@ -489,4 +507,3 @@ Contributions welcome! Areas of interest:
 - Requires permissions to access `/dev/hidraw*` devices
 - Only monitors devices through receivers (no direct USB/Bluetooth support)
 - Some features may not work on older devices (HID++ 1.0 only)
-

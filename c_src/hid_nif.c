@@ -247,9 +247,9 @@ static void cleanup_handles(ErlNifEnv* env, void* priv_data) {
 }
 
 static ErlNifFunc nif_funcs[] = {
-    {"hid_write", 2, hid_write},
-    {"hid_read", 2, hid_read},
-    {"hid_io_sync", 3, hid_io_sync}
+    {"hid_write_nif", 2, hid_write},
+    {"hid_read_nif", 2, hid_read},
+    {"hid_io_sync_nif", 3, hid_io_sync}
 };
 
 ERL_NIF_INIT(Elixir.LogitechReceiver.HID, nif_funcs, NULL, NULL, NULL, cleanup_handles)

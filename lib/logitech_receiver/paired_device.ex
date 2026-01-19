@@ -15,7 +15,7 @@ defmodule LogitechReceiver.PairedDevice do
   alias LogitechReceiver.HID
 
   # Check status every 500ms - fast enough for responsiveness
-  @ping_interval_ms 500
+  @ping_interval_ms 300
 
   defmodule DeviceInfo do
     @moduledoc """

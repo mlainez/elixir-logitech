@@ -12,8 +12,10 @@ defmodule LogitechReceiver.ReceiverManager do
 
   defmodule State do
     defstruct [
-      :receivers,        # Map of path -> pid
-      :receiver_info_cache,  # Map of path -> info (cached)
+      # Map of path -> pid
+      :receivers,
+      # Map of path -> info (cached)
+      :receiver_info_cache,
       :scan_interval_ms
     ]
   end
@@ -96,9 +98,6 @@ defmodule LogitechReceiver.ReceiverManager do
 
     Logger.info("Initializing ReceiverManager with scan interval: #{scan_interval}ms")
 
-    # Create registry for receiver processes
-    {:ok, _} = Registry.start_link(keys: :unique, name: LogitechReceiver.Registry)
-
     state = %State{
       receivers: %{},
       receiver_info_cache: %{},
@@ -128,7 +127,8 @@ defmodule LogitechReceiver.ReceiverManager do
       Enum.reduce(state.receivers, state.receiver_info_cache, fn {path, _pid}, acc ->
         case Receiver.get_info(path) do
           {:ok, info} -> Map.put(acc, path, info)
-          _ -> acc  # Keep cached info on error
+          # Keep cached info on error
+          _ -> acc
         end
       end)
 
@@ -141,10 +141,8 @@ defmodule LogitechReceiver.ReceiverManager do
   end
 
   def handle_call({:get_receiver, receiver_path}, _from, state) do
-    case Map.get(state.receivers, receiver_path) do
-      nil -> {:reply, {:error, "Receiver not found"}, state}
-      pid -> {:reply, {:ok, pid}, state}
-    end
+    pid = Map.get(state.receivers, receiver_path)
+    {:reply, pid, state}
   end
 
   def handle_call(:refresh_receivers, _from, state) do
@@ -171,7 +169,9 @@ defmodule LogitechReceiver.ReceiverManager do
       {:ok, devices} ->
         # Start or verify receiver processes
         {new_receivers, new_cache} =
-          Enum.reduce(devices, {state.receivers, state.receiver_info_cache}, fn device, {acc_receivers, acc_cache} ->
+          Enum.reduce(devices, {state.receivers, state.receiver_info_cache}, fn device,
+                                                                                {acc_receivers,
+                                                                                 acc_cache} ->
             path = device.path
 
             # Only start if not already running
@@ -182,18 +182,22 @@ defmodule LogitechReceiver.ReceiverManager do
               case LogitechReceiver.HID.open(path) do
                 {:ok, handle} ->
                   case Receiver.start_link(%{
-                    path: path,
-                    name: device.name,
-                    device_handle: handle
-                  }) do
+                         path: path,
+                         name: device.name,
+                         device_handle: handle
+                       }) do
                     {:ok, pid} ->
                       Logger.debug("Started receiver process for #{path}")
                       # Cache receiver info
                       receiver_info = %Receiver.Info{
                         path: path,
                         name: device.name,
-                        receiver_type: :unknown  # Will be detected by Receiver
+                        vendor_id: device.vendor_id,
+                        product_id: device.product_id,
+                        # Will be detected by Receiver
+                        receiver_type: :unknown
                       }
+
                       {Map.put(acc_receivers, path, pid), Map.put(acc_cache, path, receiver_info)}
 
                     {:error, reason} ->

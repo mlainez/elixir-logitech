@@ -17,7 +17,9 @@ defmodule LogitechReceiver.Receiver do
     defstruct [
       :path,
       :name,
-      :receiver_type
+      :receiver_type,
+      :vendor_id,
+      :product_id
     ]
   end
 
@@ -49,8 +51,13 @@ defmodule LogitechReceiver.Receiver do
 
   @doc """
   Get the current device state.
+  Can accept either a device path (string) or a PID.
   """
-  def get_state(device_path) do
+  def get_state(pid) when is_pid(pid) do
+    GenServer.call(pid, :get_state, 5000)
+  end
+
+  def get_state(device_path) when is_binary(device_path) do
     GenServer.call(via_tuple(device_path), :get_state, 5000)
   end
 
@@ -120,7 +127,11 @@ defmodule LogitechReceiver.Receiver do
   {:device_active, device_id}
   {:device_activity, device_id, counter}
   """
-  def on_status_change(device_path, callback_fun) do
+  def on_status_change(pid, callback_fun) when is_pid(pid) do
+    GenServer.cast(pid, {:register_callback, callback_fun})
+  end
+
+  def on_status_change(device_path, callback_fun) when is_binary(device_path) do
     GenServer.cast(via_tuple(device_path), {:register_callback, callback_fun})
   end
 
@@ -169,7 +180,7 @@ defmodule LogitechReceiver.Receiver do
 
   @impl true
   def handle_call(:get_state, _from, state) do
-    {:reply, {:ok, state}, state}
+    {:reply, state, state}
   end
 
   def handle_call(:get_paired_devices_status, _from, state) do
@@ -251,9 +262,9 @@ defmodule LogitechReceiver.Receiver do
         )
 
         case start_paired_device(state.path, device_info) do
-          {:ok, pid} ->
+          {:ok, _pid} ->
             Logger.debug("Successfully started PairedDevice for #{device_info.name}")
-            Map.put(acc, device_info.index, pid)
+            Map.put(acc, device_info.index, device_info)
 
           {:error, reason} ->
             Logger.warning(

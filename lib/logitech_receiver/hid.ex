@@ -6,12 +6,19 @@ defmodule LogitechReceiver.HID do
   - Opening/closing HID devices
   - Reading/writing to HID devices with proper I/O synchronization
   - Error recovery
+
+  The actual HID operations are delegated to a backend module (configurable for testing).
   """
 
   require Logger
   import Bitwise
 
   @on_load :load_nifs
+
+  # Get the backend module from application config, default to SystemBackend
+  defp backend do
+    Application.get_env(:logitech_receiver, :hid_backend, LogitechReceiver.HID.SystemBackend)
+  end
 
   def load_nifs do
     nif_path = :filename.join(:code.priv_dir(:logitech_receiver), ~c"hid_nif")
@@ -38,42 +45,50 @@ defmodule LogitechReceiver.HID do
   @doc "Open a HID device at the given path"
   @spec open(hid_path) :: {:ok, device_handle} | {:error, String.t()}
   def open(path) do
-    try do
-      Logger.debug("Opened HID device: #{path}")
-      {:ok, path}
-    catch
-      _type, reason ->
-        Logger.error("Exception opening HID device: #{inspect(reason)}")
-        {:error, "Failed to open device"}
-    end
+    backend().open(path)
   end
 
   @doc "Close a HID device"
   @spec close(device_handle) :: :ok
-  def close(_device) do
-    try do
-      Logger.debug("Closed HID device")
-      :ok
-    catch
-      _type, reason ->
-        Logger.warning("Exception closing HID device: #{inspect(reason)}")
-        :ok
-    end
+  def close(device) do
+    backend().close(device)
   end
 
   @doc """
   Write HID request without reading response (like Solaar's write())
+
+  This is the actual NIF function - kept as hid_write_nif to avoid conflicts.
+  Use backend().hid_write() for the implementation that can be mocked.
   """
-  def hid_write(_path, _request) do
+  def hid_write_nif(_path, _request) do
     :erlang.nif_error(:nif_not_loaded)
   end
 
   @doc """
   Read one HID response with timeout (like Solaar's _read())
   Returns :nil on timeout, {:ok, binary} on success
+
+  This is the actual NIF function - kept as hid_read_nif to avoid conflicts.
+  Use backend().hid_read() for the implementation that can be mocked.
   """
-  def hid_read(_path, _timeout_ms) do
+  def hid_read_nif(_path, _timeout_ms) do
     :erlang.nif_error(:nif_not_loaded)
+  end
+
+  # Public wrappers that use the backend
+  @doc """
+  Write data to HID device using the configured backend.
+  """
+  def hid_write(path, request) do
+    backend().hid_write(path, request)
+  end
+
+  @doc """
+  Read from HID device using the configured backend.
+  Returns nil on timeout, {:ok, binary} on success.
+  """
+  def hid_read(path, timeout_ms) do
+    backend().hid_read(path, timeout_ms)
   end
 
   @doc """
@@ -171,6 +186,15 @@ defmodule LogitechReceiver.HID do
 
   def is_relevant_message?(_), do: false
 
+  @doc """
+  Validates that a device path is a valid HID device path.
+  Accepts both real paths (/dev/hidraw*) and mock paths (/mock/hidraw*) for testing.
+  """
+  def valid_device_path?(device_path) do
+    String.starts_with?(device_path, "/dev/hidraw") or
+      String.starts_with?(device_path, "/mock/hidraw")
+  end
+
   @doc "Read HID++ feature data"
   @spec read_hid_data(device_handle, integer(), integer(), binary()) ::
           {:ok, binary()} | {:error, String.t()}
@@ -241,7 +265,7 @@ defmodule LogitechReceiver.HID do
 
       request = <<report_id, device_id>> <> padded
 
-      unless String.starts_with?(device_path, "/dev/hidraw") do
+      unless valid_device_path?(device_path) do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
@@ -331,7 +355,7 @@ defmodule LogitechReceiver.HID do
           "func=0x#{Integer.to_string(function, 16)}, no_reply=#{no_reply}"
       )
 
-      unless String.starts_with?(device_path, "/dev/hidraw") do
+      unless valid_device_path?(device_path) do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
@@ -521,7 +545,7 @@ defmodule LogitechReceiver.HID do
         "HID++ 1.0 register read: register=0x#{Integer.to_string(register, 16)}, sub=0x#{Integer.to_string(sub_register, 16)}, param=0x#{Integer.to_string(param, 16)}"
       )
 
-      unless String.starts_with?(device_path, "/dev/hidraw") do
+      unless valid_device_path?(device_path) do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
@@ -544,7 +568,7 @@ defmodule LogitechReceiver.HID do
 
   defp send_hid_request(device_path, request) do
     try do
-      unless String.starts_with?(device_path, "/dev/hidraw") do
+      unless valid_device_path?(device_path) do
         Logger.warning("Invalid device path: #{device_path}")
         {:error, "Invalid device path"}
       else
@@ -572,8 +596,13 @@ defmodule LogitechReceiver.HID do
 
   # NIF function - defined in C
   # Opens device, writes request, waits for response, closes device
-  def hid_io_sync(_device_path, _request, _timeout_ms) do
+  def hid_io_sync_nif(_device_path, _request, _timeout_ms) do
     :erlang.nif_error(:nif_not_loaded)
+  end
+
+  # Private wrapper that uses the backend
+  defp hid_io_sync(device_path, request, timeout_ms) do
+    backend().hid_io_sync(device_path, request, timeout_ms)
   end
 
   @doc """
@@ -763,138 +792,12 @@ defmodule LogitechReceiver.HID do
   @doc "List all connected HID devices matching Logitech vendor ID"
   @spec enumerate_devices() :: {:ok, [map()]} | {:error, String.t()}
   def enumerate_devices do
-    try do
-      case File.ls("/dev") do
-        {:ok, files} ->
-          hidraw_devices =
-            files
-            |> Enum.filter(&String.starts_with?(&1, "hidraw"))
-            |> Enum.map(&"/dev/#{&1}")
-            |> Enum.map(fn path ->
-              device_info = get_device_info_from_sysfs(path)
-
-              %{
-                path: path,
-                vendor_id: device_info.vendor_id,
-                product_id: device_info.product_id,
-                name: Path.basename(path),
-                syspath: device_info.syspath
-              }
-            end)
-            |> Enum.filter(fn device ->
-              # Only keep Logitech devices (vendor ID 0x046D)
-              device.vendor_id == 0x046D
-            end)
-            |> filter_duplicate_receivers()
-
-          Logger.debug("Found #{length(hidraw_devices)} Logitech HID devices (after filtering)")
-          {:ok, hidraw_devices}
-
-        {:error, reason} ->
-          Logger.error("Failed to enumerate /dev: #{reason}")
-          {:error, reason}
-      end
-    catch
-      _type, reason ->
-        Logger.error("Exception enumerating HID devices: #{inspect(reason)}")
-        {:error, "Enumeration failed"}
-    end
+    backend().enumerate_devices()
   end
 
   # Get device information from sysfs (vendor ID, product ID, device path)
-  defp get_device_info_from_sysfs(hidraw_path) do
-    device_name = Path.basename(hidraw_path)
-    device_symlink = "/sys/class/hidraw/#{device_name}/device"
-    uevent_path = "#{device_symlink}/uevent"
-
-    syspath =
-      case System.cmd("readlink", ["-f", device_symlink], stderr_to_stdout: true) do
-        {path, 0} -> String.trim(path)
-        _ -> nil
-      end
-
-    {vendor_id, product_id} =
-      case File.read(uevent_path) do
-        {:ok, content} ->
-          # Parse HID_ID line: "HID_ID=0003:0000046D:0000C52B"
-          # Format: bus:vendor:product
-          case Regex.run(~r/HID_ID=\w+:(\w+):(\w+)/, content) do
-            [_, vendor_hex, product_hex] ->
-              {String.to_integer(vendor_hex, 16), String.to_integer(product_hex, 16)}
-
-            _ ->
-              {nil, nil}
-          end
-
-        {:error, _} ->
-          {nil, nil}
-      end
-
-    %{
-      syspath: syspath,
-      vendor_id: vendor_id,
-      product_id: product_id
-    }
-  end
-
-  # Filter out child devices and non-primary USB interfaces
-  # A child device has a syspath that contains the parent's syspath plus additional components
-  # For receivers with multiple USB interfaces, we only want interface 2 (:1.2)
-  defp filter_duplicate_receivers(devices) do
-    devices_with_path = Enum.filter(devices, fn dev -> dev.syspath != nil end)
-
-    devices_with_path
-    |> Enum.reject(fn device ->
-      # Check if this device's path contains any other device's path as a prefix
-      # (and is not the same device) - this filters out child HID devices
-      Enum.any?(devices_with_path, fn potential_parent ->
-        device.path != potential_parent.path &&
-          device.syspath != potential_parent.syspath &&
-          String.starts_with?(device.syspath, potential_parent.syspath <> "/")
-      end)
-    end)
-    |> filter_usb_interfaces()
-  end
-
-  # Filter to keep only USB interface 2 (:1.2) for devices that have multiple interfaces
-  # This is needed because Logitech receivers expose multiple USB interfaces,
-  # but only interface 2 supports HID++ communication
-  defp filter_usb_interfaces(devices) do
-    # Group devices by their USB device path (without the interface part)
-    devices
-    |> Enum.group_by(fn device ->
-      # Extract the USB device path by removing the interface-specific suffix
-      # Example: ".../1-4/1-4:1.2/0003:046D:C548.0006" -> ".../1-4/"
-      case Regex.run(~r{(.*/\d+-\d+)/\d+-\d+:(\d+)\.\d+/}, device.syspath) do
-        [_, usb_path, interface_num] -> {usb_path, interface_num}
-        _ -> {device.syspath, nil}
-      end
-    end)
-    |> Enum.flat_map(fn
-      # If there are multiple interfaces for the same USB device, prefer interface 2
-      {{usb_path, _}, devices_on_same_usb} when length(devices_on_same_usb) > 1 ->
-        # Look for interface 2 (:1.2)
-        case Enum.find(devices_on_same_usb, fn dev ->
-               String.contains?(dev.syspath, ":1.2/")
-             end) do
-          nil ->
-            # No interface 2 found, keep the first one
-            Logger.debug("No interface 2 found for USB device #{usb_path}, using first interface")
-            [List.first(devices_on_same_usb)]
-
-          interface_2_device ->
-            # Found interface 2, use it
-            Logger.debug(
-              "Using interface 2 for USB device #{usb_path}: #{interface_2_device.path}"
-            )
-
-            [interface_2_device]
-        end
-
-      # Only one interface or ungroupable device, keep it
-      {_, devices} ->
-        devices
-    end)
+  def get_device_info_from_sysfs(hidraw_path) do
+    backend().get_device_info_from_sysfs(hidraw_path)
   end
 
   @doc "Get information about a device by path"
